@@ -39,6 +39,20 @@ enum HeaderTarget: Equatable {
     }
 }
 
+struct HeaderBackupSource {
+    let url: URL
+    let identity: String
+
+    init(selecting url: URL) throws {
+        let file = try HeaderBackupDestination(selecting: url.resolvingSymlinksInPath())
+        guard let identity = file.replacementID else {
+            throw HeaderToolError("The selected header backup is unavailable. Choose it again.")
+        }
+        self.url = file.url
+        self.identity = identity
+    }
+}
+
 struct HeaderBackupDestination {
     let url: URL
     let replacementID: String?
@@ -241,7 +255,7 @@ struct HeaderToolForm {
     var changeMode = HeaderChangeMode.credentials
     var target: HeaderTarget?
     var backupDestination: HeaderBackupDestination?
-    var restoreFile: URL?
+    var restoreFile: HeaderBackupSource?
     var externalRestore = false
     var includeHidden = false
     var current = HeaderCredentials()
@@ -304,7 +318,7 @@ struct HeaderToolForm {
         case .restore:
             if externalRestore {
                 guard let restoreFile else { throw HeaderToolError("Choose the backup file for this volume.") }
-                args += ["--from", restoreFile.path]
+                args += ["--from", restoreFile.url.path, "--from-id", restoreFile.identity]
             }
             args.append("--yes")
         case .change:
@@ -577,7 +591,7 @@ struct HeaderToolsView: View {
             return "\(volume)\n\n\(change)"
         }
         if form.externalRestore, let source = form.restoreFile {
-            return "\(volume)\n\nBackup file: \(source.path)\n\nThe matching primary header and its embedded copy, if present, will be replaced. A backup from another volume can make this volume inaccessible."
+            return "\(volume)\n\nBackup file: \(source.url.path)\n\nThe matching primary header and its embedded copy, if present, will be replaced. A backup from another volume can make this volume inaccessible."
         }
         return "\(volume)\n\nThe embedded backup will replace the matching primary header."
     }
@@ -683,7 +697,7 @@ struct HeaderToolsView: View {
     private func fileRow(_ title: String, save: Bool) -> some View {
         HStack {
             Text(title).font(.headline)
-            if let file = save ? form.backupDestination?.url : form.restoreFile {
+            if let file = save ? form.backupDestination?.url : form.restoreFile?.url {
                 Text(file.path).lineLimit(1).truncationMode(.middle).help(file.path)
             }
             Spacer()
@@ -693,7 +707,14 @@ struct HeaderToolsView: View {
                 } else {
                     let panel = NSOpenPanel()
                     panel.prompt = "Choose Backup"
-                    if panel.runModal() == .OK { form.restoreFile = panel.url }
+                    guard panel.runModal() == .OK, let url = panel.url else { return }
+                    do {
+                        form.restoreFile = try HeaderBackupSource(selecting: url)
+                        session.clearMessage()
+                    } catch {
+                        form.restoreFile = nil
+                        session.showError(error)
+                    }
                 }
             }.accessibilityLabel("Choose backup file")
         }

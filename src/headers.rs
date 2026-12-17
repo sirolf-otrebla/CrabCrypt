@@ -415,7 +415,24 @@ pub struct ExternalBackup(Vec<u8>);
 
 impl ExternalBackup {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut file = File::open(path)?;
+        Self::read_backup(File::open(path)?)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn open_selected_file(path: &Path, device: u64, inode: u64) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if (metadata.dev(), metadata.ino()) != (device, inode) {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                "selected header backup was replaced; choose it again",
+            ));
+        }
+        Self::read_backup(file)
+    }
+
+    fn read_backup(mut file: File) -> io::Result<Self> {
         let mut bytes = vec![0; external_size(&file)?];
         file.read_exact(&mut bytes)?;
         Ok(Self(bytes))

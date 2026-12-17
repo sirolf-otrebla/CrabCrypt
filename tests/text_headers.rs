@@ -240,6 +240,26 @@ fn internal_restore_and_primary_fallback_use_embedded_header() {
         &format!("{OUTER}\n1\n\nn\ny\n{}\n", backup.display()),
     ));
     assert!(transcript.contains("Using the embedded backup"));
+    let saved = fs::read(&backup).unwrap();
+    for selection in ["1\n".to_owned(), format!("2\ny\n{}\n", backup.display())] {
+        for (password, message) in [
+            ("wrong", "Incorrect password"),
+            (OUTER, "entropy input ended early"),
+        ] {
+            let failed = run(
+                CRAB.as_ref(),
+                &["--restore-headers", "--hash=sha512"],
+                Some(&host),
+                &format!("{selection}{password}\n1\n\n"),
+            );
+            assert!(!failed.status.success());
+            let output = [failed.stdout, failed.stderr].concat();
+            let output = String::from_utf8_lossy(&output);
+            assert!(output.contains(message), "{output}");
+            assert!(fs::read(&host).unwrap() == damaged);
+            assert!(fs::read(&backup).unwrap() == saved);
+        }
+    }
     success(run(
         CRAB.as_ref(),
         &[

@@ -45,6 +45,14 @@ struct HeaderToolsTests {
             preconditionFailure("Accepted a recycled disk path")
         } catch { precondition(error.localizedDescription.contains("changed")) }
 
+        form.action = .restore
+        let reviewed = try form.request(currentID: { _ in 123 })
+        precondition(reviewed.arguments.contains("--device-id"))
+        do {
+            _ = try form.request(currentID: { _ in 321 })
+            preconditionFailure("Accepted a different disk at restore confirmation")
+        } catch { precondition(error.localizedDescription.contains("changed")) }
+
         form = HeaderToolForm(action: .change, target: target)
         form.current.password = "old"
         form.current.pim = "30"
@@ -290,7 +298,16 @@ struct HeaderToolsTests {
         try await run(repair)
         repair.current = original
         repair.externalRestore = true
-        repair.restoreFile = backup
+        repair.restoreFile = try HeaderBackupSource(selecting: backup)
+        let before = try Data(contentsOf: source)
+        let approved = backup.appendingPathExtension("approved")
+        try FileManager.default.moveItem(at: backup, to: approved)
+        try replacement.write(to: backup)
+        try await run(repair, shouldFail: true)
+        precondition(session.message?.contains("backup was replaced") == true)
+        let unchangedVolume = try Data(contentsOf: source)
+        precondition(unchangedVolume == before)
+        repair.restoreFile = try HeaderBackupSource(selecting: backup)
         try await run(repair)
         repair.externalRestore = false
         try await run(repair)
@@ -316,7 +333,7 @@ struct HeaderToolsTests {
             damaged.resetBytes(in: primary)
             if external { damaged.resetBytes(in: embedded) }
             try damaged.write(to: volume)
-            try await perform(HeaderToolForm(action: .restore, target: target, restoreFile: external ? backup : nil,
+            try await perform(HeaderToolForm(action: .restore, target: target, restoreFile: external ? try HeaderBackupSource(selecting: backup) : nil,
                                              externalRestore: external, current: hidden))
             let restored = try Data(contentsOf: volume)
             precondition(restored.count == original.count)
