@@ -775,7 +775,7 @@ struct AppSessionsTests {
         let sessions = AppSessions<URL>()
         var mounted = [VolumeWorkspace<URL>]()
         do {
-            for name in ["First.hc", "Second.hc"] {
+            for name in ["LiveFirst.hc", "LiveSecond.hc"] {
                 await manager.refresh()
                 guard let slot = manager.freeSlots.first else { throw Failure(message: "No available mount slot") }
                 let source = dir.appendingPathComponent(name)

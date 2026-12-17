@@ -20,9 +20,9 @@ Check hidden volume creation on APFS containers with tree-backed checkpoints and
 
 ## 4. Manage concurrent sessions
 
-Enable eject on quit. A busy file should prevent quitting. Close it and retry. All volumes should eject and the app should quit. Repeat with no files open from the start. (M06, U03)
+Exercise Quit from the menu bar with a busy file, close the file and retry. Check actual Mac sleep, logout and shutdown with each automatic eject setting. The controller checks used live mounts with simulated idle and sleep events. (M06, U03)
 
-Connect a physical drive saved as a favorite and check which volume opens. Compare simultaneous mounts on one host, first with different containers and then with the same volume. CrabCrypt currently requires exclusive write access. (M04, M05, U01)
+Enable **Mount when this drive is connected** for a physical favorite and verify the volume that opens after reconnection. A GPT disk image exercised the arrival callback. Compare concurrent access with older workers and VeraCrypt. CrabCrypt requires exclusive write access. (M04, M05, U01)
 
 ## 5. Open files from Finder and restore settings
 
