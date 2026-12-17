@@ -966,7 +966,7 @@ private extension String {
 }
 
 // Disk Arbitration also reports unformatted media that never receives a mount notification.
-private final class DiskChanges: ObservableObject {
+final class DiskChanges: ObservableObject {
     @Published var revision = 0
     private var session: DASession?
 
