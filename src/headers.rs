@@ -27,6 +27,20 @@ pub struct Credentials<'a> {
     pub keyfiles: &'a [PathBuf],
 }
 
+impl Credentials<'_> {
+    fn keeps_password_and_pim(&self, current: &Self) -> bool {
+        self.password == current.password && self.pim == current.pim
+    }
+
+    fn validate_change(&self, current: &Self, current_prf: Prf) -> io::Result<Prf> {
+        let prf = self.prf.unwrap_or(current_prf);
+        if !self.keeps_password_and_pim(current) || prf != current_prf {
+            super::validate_new_pim(self.password, self.pim, prf)?;
+        }
+        Ok(prf)
+    }
+}
+
 struct UserKey {
     password: Zeroizing<Vec<u8>>,
     pim: u32,
@@ -282,19 +296,6 @@ pub fn check_backup_credentials(
     })
 }
 
-fn backed_up_slot(
-    source: &Source,
-    hidden: bool,
-    credentials: &Credentials<'_>,
-    excluded: Option<(u64, u64)>,
-    entropy: &mut Entropy,
-) -> io::Result<Vec<u8>> {
-    let user = UserKey::from(credentials, excluded)?;
-    backup_header(source, hidden, &user)?
-        .0
-        .reencrypt(&user, entropy)
-}
-
 /// Writes a freshly salted 128 KiB V2 or 1 KiB V1 backup. V2 can include a
 /// hidden header; otherwise the second slot is random data.
 pub fn backup(
@@ -327,40 +328,75 @@ pub fn backup_to(
     destination: BackupDestination<'_>,
     normal: &Credentials<'_>,
     hidden: Option<&Credentials<'_>>,
-    mut entropy: Entropy,
+    entropy: Entropy,
 ) -> io::Result<()> {
-    keyfiles::check_destination(destination.path, normal.keyfiles)?;
-    if let Some(hidden) = hidden {
-        keyfiles::check_destination(destination.path, hidden.keyfiles)?;
+    BackupReport::save_headers(target, destination, normal, hidden, entropy).map(|_| ())
+}
+
+#[derive(Default)]
+pub struct BackupReport {
+    pub used_embedded: bool,
+}
+
+impl BackupReport {
+    fn encrypt_slot(
+        &mut self,
+        source: &Source,
+        hidden: bool,
+        credentials: &Credentials<'_>,
+        excluded: Option<(u64, u64)>,
+        entropy: &mut Entropy,
+    ) -> io::Result<Vec<u8>> {
+        let user = UserKey::from(credentials, excluded)?;
+        let (header, embedded) = backup_header(source, hidden, &user)?;
+        self.used_embedded |= embedded;
+        header.reencrypt(&user, entropy)
     }
-    let source = target.open_backup_source()?;
-    let excluded = destination.identity()?;
-    if excluded.is_some() && source.container_identity()? == excluded {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "the header backup cannot replace its source volume",
-        ));
-    }
-    let normal_slot = backed_up_slot(&source, false, normal, excluded, &mut entropy)?;
-    let hidden_slot = match hidden {
-        Some(_) if normal_slot.len() == HEADER_LEN => {
+
+    pub fn save_headers(
+        target: Target<'_>,
+        destination: BackupDestination<'_>,
+        normal: &Credentials<'_>,
+        hidden: Option<&Credentials<'_>>,
+        mut entropy: Entropy,
+    ) -> io::Result<Self> {
+        keyfiles::check_destination(destination.path, normal.keyfiles)?;
+        if let Some(hidden) = hidden {
+            keyfiles::check_destination(destination.path, hidden.keyfiles)?;
+        }
+        let source = target.open_backup_source()?;
+        let excluded = destination.identity()?;
+        if excluded.is_some() && source.container_identity()? == excluded {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "a VeraCrypt V1 normal volume has no hidden header slot",
+                "the header backup cannot replace its source volume",
             ));
         }
-        Some(credentials) => backed_up_slot(&source, true, credentials, excluded, &mut entropy)?,
-        None => {
-            let mut bytes = vec![0; normal_slot.len()];
-            entropy.fill(&mut bytes)?;
-            bytes
-        }
-    };
-    destination.write_backup(|mut file| {
-        file.write_all(&normal_slot)?;
-        file.write_all(&hidden_slot)?;
-        file.sync_all()
-    })
+        let mut report = Self::default();
+        let normal_slot = report.encrypt_slot(&source, false, normal, excluded, &mut entropy)?;
+        let hidden_slot = match hidden {
+            Some(_) if normal_slot.len() == HEADER_LEN => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "a VeraCrypt V1 normal volume has no hidden header slot",
+                ));
+            }
+            Some(credentials) => {
+                report.encrypt_slot(&source, true, credentials, excluded, &mut entropy)?
+            }
+            None => {
+                let mut bytes = vec![0; normal_slot.len()];
+                entropy.fill(&mut bytes)?;
+                bytes
+            }
+        };
+        destination.write_backup(|mut file| {
+            file.write_all(&normal_slot)?;
+            file.write_all(&hidden_slot)?;
+            file.sync_all()
+        })?;
+        Ok(report)
+    }
 }
 
 fn external_size(file: &File) -> io::Result<usize> {
@@ -379,7 +415,24 @@ pub struct ExternalBackup(Vec<u8>);
 
 impl ExternalBackup {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut file = File::open(path)?;
+        Self::read_backup(File::open(path)?)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn open_selected_file(path: &Path, device: u64, inode: u64) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if (metadata.dev(), metadata.ino()) != (device, inode) {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                "selected header backup was replaced; choose it again",
+            ));
+        }
+        Self::read_backup(file)
+    }
+
+    fn read_backup(mut file: File) -> io::Result<Self> {
         let mut bytes = vec![0; external_size(&file)?];
         file.read_exact(&mut bytes)?;
         Ok(Self(bytes))
@@ -497,15 +550,18 @@ pub fn review_change_pim(
     old: &Credentials<'_>,
     new: &Credentials<'_>,
 ) -> io::Result<Prf> {
-    let prf = match new.prf.or(old.prf) {
-        Some(prf) => prf,
-        None => on_host(target, Access::ReadOnly, |source| {
+    let current_prf = match (old.prf, new.prf) {
+        (Some(prf), _) => prf,
+        (None, Some(prf)) if !new.keeps_password_and_pim(old) => {
+            super::validate_new_pim(new.password, new.pim, prf)?;
+            return Ok(prf);
+        }
+        _ => on_host(target, Access::ReadOnly, |source| {
             let user = UserKey::from(old, None)?;
             Ok(from_group(source, 0, &user)?.prf)
         })?,
     };
-    super::validate_new_pim(new.password, new.pim, prf)?;
-    Ok(prf)
+    new.validate_change(old, current_prf)
 }
 
 /// Changes only the unlocked volume's header credentials. Each pass uses a
@@ -526,14 +582,10 @@ pub fn change_with_entropy(
     passes: NonZeroU32,
     mut entropy: Entropy,
 ) -> io::Result<()> {
-    let keeps_password_and_pim = old.password == new.password && old.pim == new.pim;
     on_host(target, Access::ReadWrite, |source| {
-        let old = UserKey::from(old, None)?;
-        let header = from_group(source, 0, &old)?;
-        let prf = new.prf.unwrap_or(header.prf);
-        if !keeps_password_and_pim || prf != header.prf {
-            super::validate_new_pim(new.password, new.pim, prf)?;
-        }
+        let current_key = UserKey::from(old, None)?;
+        let header = from_group(source, 0, &current_key)?;
+        new.validate_change(old, header.prf)?;
         let new = UserKey::from(new, source.container_identity()?)?;
         let slot = header.slot();
         let embedded = header
@@ -542,7 +594,7 @@ pub fn change_with_entropy(
             .has_backup_header()
             .then(|| source.len() - GROUP);
         if let Some(base) = embedded {
-            matches_slot(source, base, &old, &header)?;
+            matches_slot(source, base, &current_key, &header)?;
         }
         for offset in embedded
             .map(|base| base + slot)
@@ -591,6 +643,15 @@ mod tests {
             keyfiles: &[keyfile],
             ..current
         };
+        assert_eq!(review_change_pim(target, &current, &added)?, Prf::Sha512);
+        let auto = Credentials {
+            prf: None,
+            ..current
+        };
+        for prf in [None, Some(Prf::Sha512)] {
+            let replacement = Credentials { prf, ..added };
+            assert_eq!(review_change_pim(target, &auto, &replacement)?, Prf::Sha512);
+        }
         change(target, &current, &added, NonZeroU32::MIN)?;
         for backup in [false, true] {
             let options = crate::OpenOptions {
@@ -614,6 +675,8 @@ mod tests {
                 ..added
             },
         ] {
+            let review = review_change_pim(target, &added, &changed).unwrap_err();
+            assert_eq!(review.kind(), ErrorKind::InvalidInput);
             let rejected = change(target, &added, &changed, NonZeroU32::MIN).unwrap_err();
             assert_eq!(rejected.kind(), ErrorKind::InvalidInput);
             assert_eq!(fs::read(&path)?, before);

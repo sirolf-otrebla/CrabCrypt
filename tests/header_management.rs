@@ -132,6 +132,17 @@ fn external_backup_recovers_both_credentials_after_both_header_groups_are_lost()
         );
         assert_ne!(after_both[at..at + 64], saved[at..at + 64]);
     }
+
+    // A subsequent hidden-only repair must work with just its embedded copy.
+    let mut damaged = after_both;
+    damaged[SLOT..GROUP].fill(0);
+    fs::write(&path, &damaged).unwrap();
+    headers::restore(target, None, &HIDDEN).unwrap();
+    let repaired = fs::read(&path).unwrap();
+    assert!(repaired[..SLOT] == damaged[..SLOT]);
+    assert!(repaired[GROUP..] == damaged[GROUP..]);
+    assert!(plaintext(&path, &HIDDEN, false) == hidden);
+    assert!(plaintext(&path, &OUTER, false) == normal);
 }
 
 #[test]
@@ -364,6 +375,8 @@ fn desktop_worker_checks_selected_identity_and_reads_both_credentials_from_stdin
     let dir = tempfile::tempdir().unwrap();
     let path = host(&dir);
     let meta = fs::metadata(&path).unwrap();
+    let keyfile = dir.path().join("replacement keyfile");
+    fs::write(&keyfile, b"disposable keyfile material").unwrap();
     let command = |id: String| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabcrypt"));
         cmd.args(["headers", "change"])
@@ -378,7 +391,9 @@ fn desktop_worker_checks_selected_identity_and_reads_both_credentials_from_stdin
                 "--credentials-stdin",
                 "--file-id",
             ])
-            .arg(id);
+            .arg(id)
+            .arg("--new-keyfile")
+            .arg(&keyfile);
         cmd
     };
     let input = r#"[{"password":"crabcrypt-outer-test-password","pim":1},{"password":"replacement for desktop worker","pim":2}]"#;
@@ -403,9 +418,48 @@ fn desktop_worker_checks_selected_identity_and_reads_both_credentials_from_stdin
         password: b"replacement for desktop worker",
         pim: 2,
         prf: Some(Prf::Sha256),
-        keyfiles: &[],
+        keyfiles: std::slice::from_ref(&keyfile),
     };
-    assert!(plaintext(&path, &new, true) == plaintext(&fixture("outer-hidden.hc"), &OUTER, false));
+    let expected = plaintext(&fixture("outer-hidden.hc"), &OUTER, false);
+    let password_only = Credentials {
+        keyfiles: &[],
+        ..new
+    };
+    for backup in [false, true] {
+        assert!(volume(&path, &OUTER, backup).is_err());
+        assert!(volume(&path, &password_only, backup).is_err());
+        assert!(plaintext(&path, &new, backup) == expected);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let mut remove = Command::new(env!("CARGO_BIN_EXE_crabcrypt"));
+        remove
+            .args([
+                "-t",
+                "-C",
+                "--non-interactive",
+                "--stdin",
+                "--hash=sha256",
+                "--pim=2",
+                "--new-password=replacement for desktop worker",
+                "--new-pim=2",
+                "--new-keyfiles=",
+                "--random-source=/dev/urandom",
+                "--keyfiles",
+            ])
+            .arg(&keyfile)
+            .arg(&path);
+        let result = feed(&mut remove, "replacement for desktop worker\n");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        for backup in [false, true] {
+            assert!(volume(&path, &new, backup).is_err());
+            assert!(plaintext(&path, &password_only, backup) == expected);
+        }
+    }
 }
 
 fn veracrypt() -> Command {

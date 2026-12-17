@@ -38,9 +38,10 @@ enum HelpTopic: String, CaseIterable, Identifiable {
             ]
         case .headers:
             [
-                ("Back up a header", "Choose **Tools → Volume Header Tools…**, select the file or disk, and choose the backup operation. Supply the volume’s credentials and choose a destination for the encrypted header backup."),
-                ("Open through the embedded backup", "In **Unlock options**, turn on **Use embedded backup header**. This can open a volume whose primary header is damaged."),
-                ("Restore or change credentials", "Use **Volume Header Tools** to restore from an embedded or external backup or change the password, PIM, keyfiles, or key derivation method. A restored header uses the credentials it had when it was backed up.")
+                ("Back up a header", "Eject the volume, then choose **Tools → Volume Header Tools… → Back Up**. Select the container or disk, choose a backup file and enter the normal or outer credentials. To back up both headers, select **Include the hidden volume header** and enter its credentials too."),
+                ("Recover a damaged primary header", "Try **Use embedded backup header** in **Unlock options**. If the volume opens, eject it and choose **Restore → Embedded backup** in Volume Header Tools to repair the primary header. Legacy V1 volumes require an external backup file."),
+                ("Restore from a file", "Choose **Restore → Backup file** and select a backup from this volume. Use the credentials from the time of the backup. To restore only the hidden volume header, enter the hidden credentials. Restore each volume separately if both headers need repair."),
+                ("Change a password or keyfiles", "Choose **Change Credentials**, enter the current credentials and review the new ones before confirming. Reopen the volume with the new credentials, then save a new header backup.")
             ]
         case .questions:
             [
@@ -65,6 +66,7 @@ enum HelpTopic: String, CaseIterable, Identifiable {
             ]
         case .releaseNotes:
             [
+                ("CrabCrypt 0.4.0 for macOS", "Volume Header Tools explains how to restore a hidden header independently and reports when it used an embedded copy to create a backup. Recovery checks that the selected volume and backup file still match your choices."),
                 ("CrabCrypt 0.3.0 for macOS", "When mounting an outer volume for writing, enable hidden volume protection and enter the hidden volume credentials. If a write would overwrite hidden data, CrabCrypt warns you and blocks that write and all further writes until you eject the volume."),
                 ("CrabCrypt 0.2.0 for macOS", "Create encrypted containers or disks, read and write supported VeraCrypt volumes in Finder, and add files directly in CrabCrypt. Use the menu bar to mount favorites and manage volumes when the main window is closed."),
                 ("Moving from VeraCrypt", "Import supported profile settings, keyfiles and favorites. Back up or restore headers and use the same credentials to open a compatible volume in either app.")

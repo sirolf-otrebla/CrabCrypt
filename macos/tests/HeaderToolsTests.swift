@@ -45,6 +45,14 @@ struct HeaderToolsTests {
             preconditionFailure("Accepted a recycled disk path")
         } catch { precondition(error.localizedDescription.contains("changed")) }
 
+        form.action = .restore
+        let reviewed = try form.request(currentID: { _ in 123 })
+        precondition(reviewed.arguments.contains("--device-id"))
+        do {
+            _ = try form.request(currentID: { _ in 321 })
+            preconditionFailure("Accepted a different disk at restore confirmation")
+        } catch { precondition(error.localizedDescription.contains("changed")) }
+
         form = HeaderToolForm(action: .change, target: target)
         form.current.password = "old"
         form.current.pim = "30"
@@ -236,6 +244,7 @@ struct HeaderToolsTests {
 
         var form = HeaderToolForm(target: target, backupDestination: try HeaderBackupDestination(selecting: backup), current: original)
         try await run(form)
+        precondition(session.message?.contains("embedded copy") == false)
         let saved = try Data(contentsOf: backup)
         precondition(saved.count == 131_072)
         try await run(form, shouldFail: true)
@@ -250,10 +259,21 @@ struct HeaderToolsTests {
         guard try Data(contentsOf: backup) == unselected, try Data(contentsOf: moved) == saved else {
             throw HeaderToolError("A changed backup destination lost one of its existing files.")
         }
+        guard case .container(let source, _) = target else { preconditionFailure("Expected a file container") }
+        var damaged = try Data(contentsOf: source)
+        damaged.resetBytes(in: 0..<65_536)
+        try damaged.write(to: source)
         form.backupDestination = try HeaderBackupDestination(selecting: backup)
         try await run(form)
+        precondition(session.message?.contains("embedded copy") == true)
+        guard try Data(contentsOf: source) == damaged else {
+            throw HeaderToolError("Saving an external backup changed the damaged volume.")
+        }
         let replacement = try Data(contentsOf: backup)
         precondition(replacement.count == saved.count && replacement != saved)
+        try await run(HeaderToolForm(action: .restore, target: target, current: original))
+        let repaired = try Data(contentsOf: source)
+        precondition(repaired.dropFirst(65_536) == damaged.dropFirst(65_536))
         form = HeaderToolForm(action: .change, target: target, current: original)
         form.replacement.password = "new fixture test password"
         form.confirmPassword = form.replacement.password
@@ -261,16 +281,67 @@ struct HeaderToolsTests {
         form.wipePasses = "1"
         try await run(form)
         try await checkLivePIMReview(target: target, helper: helper, password: form.replacement.password)
+        var keys = HeaderToolForm(action: .change, changeMode: .keyfiles, target: target, current: form.replacement)
+        keys.wipePasses = "1"
+        for name in ["first keyfile", "replacement keyfile"] {
+            let file = backup.deletingLastPathComponent().appendingPathComponent(name)
+            try Data(name.utf8).write(to: file)
+            keys.replacement.keyfiles = [.local(file)]
+            try await run(keys)
+            keys.current.keyfiles = keys.replacement.keyfiles
+        }
+        keys.changeMode = .removeAllKeyfiles
+        try await run(keys)
         var repair = HeaderToolForm(action: .restore, target: target, current: original)
         try await run(repair, shouldFail: true)
         repair.current.password = form.replacement.password
         try await run(repair)
         repair.current = original
         repair.externalRestore = true
-        repair.restoreFile = backup
+        repair.restoreFile = try HeaderBackupSource(selecting: backup)
+        let before = try Data(contentsOf: source)
+        let approved = backup.appendingPathExtension("approved")
+        try FileManager.default.moveItem(at: backup, to: approved)
+        try replacement.write(to: backup)
+        try await run(repair, shouldFail: true)
+        precondition(session.message?.contains("backup was replaced") == true)
+        let unchangedVolume = try Data(contentsOf: source)
+        precondition(unchangedVolume == before)
+        repair.restoreFile = try HeaderBackupSource(selecting: backup)
         try await run(repair)
         repair.externalRestore = false
         try await run(repair)
+        try await checkHiddenRecovery(directory: backup.deletingLastPathComponent()) { try await run($0) }
+    }
+
+    @MainActor static func checkHiddenRecovery(directory: URL, perform: (HeaderToolForm) async throws -> Void) async throws {
+        let volume = directory.appendingPathComponent("outer-hidden.hc")
+        let backup = directory.appendingPathComponent("both-headers")
+        let original = try Data(contentsOf: URL(fileURLWithPath: "tests/fixtures/outer-hidden.hc"))
+        try original.write(to: volume)
+        let target = try HeaderTarget.container(at: volume)
+        let hidden = HeaderCredentials(password: "crabcrypt-hidden-test-password", pim: "2", prf: "sha256")
+        let outer = HeaderCredentials(password: "crabcrypt-outer-test-password", pim: "1", prf: "sha512")
+        try await perform(HeaderToolForm(target: target, backupDestination: try HeaderBackupDestination(selecting: backup),
+                                         includeHidden: true, current: outer, hidden: hidden))
+
+        let slot = 65_536
+        let primary = slot..<(2 * slot)
+        let embedded = (original.count - slot)..<original.count
+        for external in [false, true] {
+            var damaged = original
+            damaged.resetBytes(in: primary)
+            if external { damaged.resetBytes(in: embedded) }
+            try damaged.write(to: volume)
+            try await perform(HeaderToolForm(action: .restore, target: target, restoreFile: external ? try HeaderBackupSource(selecting: backup) : nil,
+                                             externalRestore: external, current: hidden))
+            let restored = try Data(contentsOf: volume)
+            precondition(restored.count == original.count)
+            precondition(restored[..<slot] == original[..<slot])
+            precondition(restored[primary.upperBound..<embedded.lowerBound] == original[primary.upperBound..<embedded.lowerBound])
+            precondition(restored[primary] != damaged[primary])
+            precondition((restored[embedded] != damaged[embedded]) == external)
+        }
     }
 
     @MainActor static func checkLivePIMReview(target: HeaderTarget, helper: URL, password: String) async throws {

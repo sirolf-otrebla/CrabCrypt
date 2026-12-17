@@ -39,6 +39,20 @@ enum HeaderTarget: Equatable {
     }
 }
 
+struct HeaderBackupSource {
+    let url: URL
+    let identity: String
+
+    init(selecting url: URL) throws {
+        let file = try HeaderBackupDestination(selecting: url.resolvingSymlinksInPath())
+        guard let identity = file.replacementID else {
+            throw HeaderToolError("The selected header backup is unavailable. Choose it again.")
+        }
+        self.url = file.url
+        self.identity = identity
+    }
+}
+
 struct HeaderBackupDestination {
     let url: URL
     let replacementID: String?
@@ -241,7 +255,7 @@ struct HeaderToolForm {
     var changeMode = HeaderChangeMode.credentials
     var target: HeaderTarget?
     var backupDestination: HeaderBackupDestination?
-    var restoreFile: URL?
+    var restoreFile: HeaderBackupSource?
     var externalRestore = false
     var includeHidden = false
     var current = HeaderCredentials()
@@ -304,7 +318,7 @@ struct HeaderToolForm {
         case .restore:
             if externalRestore {
                 guard let restoreFile else { throw HeaderToolError("Choose the backup file for this volume.") }
-                args += ["--from", restoreFile.path]
+                args += ["--from", restoreFile.url.path, "--from-id", restoreFile.identity]
             }
             args.append("--yes")
         case .change:
@@ -328,13 +342,17 @@ struct HeaderToolForm {
                 throw HeaderToolError("Enter at least one header overwrite pass.")
             }
             args += ["--wipe-passes", String(passes)] + next.options(prefix: "new-")
-            secrets.append(try next.secret(effectiveKeyfiles: keys, defaultPIM: usesNewKDFDefaultPIM ? 0 : secrets[0].pim))
+            let newSecret = try next.secret(effectiveKeyfiles: keys, defaultPIM: usesNewKDFDefaultPIM ? 0 : secrets[0].pim)
+            secrets.append(newSecret)
+            if reviewPIM {
+                args.append("--review-pim")
+                let keepsPasswordAndPIM = secrets[0].password.utf8.elementsEqual(newSecret.password.utf8)
+                    && secrets[0].pim == newSecret.pim
+                let detectsCurrentKDF = current.prf.isEmpty && (next.prf.isEmpty || keepsPasswordAndPIM)
+                usedKeyfiles = detectsCurrentKDF ? current.keyfiles : []
+            }
         }
         args.append("--credentials-stdin")
-        if reviewPIM {
-            args.append("--review-pim")
-            usedKeyfiles = current.prf.isEmpty && replacement.prf.isEmpty ? current.keyfiles : []
-        }
         return HeaderToolRequest(arguments: args, input: try JSONEncoder().encode(secrets)) { [usedKeyfiles] in
             try VolumeKeyfiles.authorization(for: usedKeyfiles, pin: tokenPIN)
         }
@@ -455,10 +473,15 @@ final class HeaderToolsSession: ObservableObject {
             case .restore: "Restored the volume header."
             case .change: "Updated the volume credentials. Use the new credentials the next time you unlock it."
             }
-            Task {
+            Task { [action = form.action] in
                 do {
-                    _ = try await job.execute(with: helper)
-                    message = completed
+                    let output = try await job.execute(with: helper)
+                    if action == .backup && !output.isEmpty {
+                        let notice = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                        message = "\(completed)\n\(notice)"
+                    } else {
+                        message = completed
+                    }
                 } catch { showError(error) }
                 running = nil
             }
@@ -568,7 +591,7 @@ struct HeaderToolsView: View {
             return "\(volume)\n\n\(change)"
         }
         if form.externalRestore, let source = form.restoreFile {
-            return "\(volume)\n\nBackup file: \(source.path)\n\nBoth header copies will be replaced. A backup from another volume can make this volume inaccessible."
+            return "\(volume)\n\nBackup file: \(source.url.path)\n\nThe matching primary header and its embedded copy, if present, will be replaced. A backup from another volume can make this volume inaccessible."
         }
         return "\(volume)\n\nThe embedded backup will replace the matching primary header."
     }
@@ -591,6 +614,8 @@ struct HeaderToolsView: View {
             Text("Backup file").tag(true)
         }.pickerStyle(.radioGroup)
         if form.externalRestore { fileRow("Backup file", save: false) }
+        Text("To restore only the hidden header, enter the hidden volume’s distinct credentials from the time of backup. If using a file, choose one that includes the hidden header.")
+            .font(.callout)
         HeaderCredentialFields(title: "Backup credentials", credentials: $form.current, showCredentials: $showCurrentCredentials)
     }
 
@@ -672,7 +697,7 @@ struct HeaderToolsView: View {
     private func fileRow(_ title: String, save: Bool) -> some View {
         HStack {
             Text(title).font(.headline)
-            if let file = save ? form.backupDestination?.url : form.restoreFile {
+            if let file = save ? form.backupDestination?.url : form.restoreFile?.url {
                 Text(file.path).lineLimit(1).truncationMode(.middle).help(file.path)
             }
             Spacer()
@@ -682,7 +707,14 @@ struct HeaderToolsView: View {
                 } else {
                     let panel = NSOpenPanel()
                     panel.prompt = "Choose Backup"
-                    if panel.runModal() == .OK { form.restoreFile = panel.url }
+                    guard panel.runModal() == .OK, let url = panel.url else { return }
+                    do {
+                        form.restoreFile = try HeaderBackupSource(selecting: url)
+                        session.clearMessage()
+                    } catch {
+                        form.restoreFile = nil
+                        session.showError(error)
+                    }
                 }
             }.accessibilityLabel("Choose backup file")
         }

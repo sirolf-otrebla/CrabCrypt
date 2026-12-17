@@ -57,6 +57,14 @@ impl Current {
         Target::Path(path)
     }
 
+    fn select_target<'a>(&self, path: &'a Path) -> io::Result<Target<'a>> {
+        match self.target(path) {
+            #[cfg(unix)]
+            Target::Path(path) => Target::select(path),
+            selected => Ok(selected),
+        }
+    }
+
     pub(super) fn credentials<'a>(&'a self, secret: &'a Secret) -> Credentials<'a> {
         Credentials {
             password: secret.password.as_bytes(),
@@ -91,6 +99,9 @@ enum Action {
         hidden_keyfiles: Vec<PathBuf>,
     },
     /// Restore the header matching the supplied backup credentials.
+    ///
+    /// To restore just the hidden header, use its distinct backup credentials.
+    /// An external backup must have been created with the hidden header included.
     Restore {
         volume: PathBuf,
         #[command(flatten)]
@@ -98,6 +109,9 @@ enum Action {
         /// Use an external VeraCrypt backup. Omit to repair from a V2 embedded backup.
         #[arg(long)]
         from: Option<PathBuf>,
+        #[cfg(target_os = "macos")]
+        #[arg(long, hide = true, requires = "from", value_parser = file_identity)]
+        from_id: Option<(u64, u64)>,
         #[command(flatten)]
         current: Current,
         /// Confirm replacement of the selected volume's header from this backup.
@@ -150,6 +164,7 @@ impl Headers {
                 hidden_keyfiles,
                 entropy,
             } => {
+                let target = current.select_target(&volume)?;
                 let entropy = entropy.read(current.prf.unwrap_or(Prf::Sha512).into())?;
                 let mut prompts = vec!["Normal or outer volume password: "];
                 if include_hidden {
@@ -171,33 +186,55 @@ impl Headers {
                 };
                 #[cfg(not(target_os = "macos"))]
                 let destination = BackupDestination::new(&destination);
-                headers::backup_to(
-                    current.target(&volume),
+                let report = headers::BackupReport::save_headers(
+                    target,
                     destination,
                     &current.credentials(&secrets[0]),
                     hidden.as_ref(),
                     entropy,
-                )
+                )?;
+                if report.used_embedded {
+                    println!(
+                        "A primary header could not be opened. The backup used its embedded copy. The volume itself is unchanged."
+                    );
+                }
+                Ok(())
             }
             Action::Restore {
                 volume,
                 from,
+                #[cfg(target_os = "macos")]
+                from_id,
                 current,
                 entropy,
                 ..
             } => {
+                let target = current.select_target(&volume)?;
+                let external = from
+                    .as_deref()
+                    .map(|path| {
+                        #[cfg(target_os = "macos")]
+                        if let Some((device, inode)) = from_id {
+                            return headers::ExternalBackup::open_selected_file(
+                                path, device, inode,
+                            );
+                        }
+                        headers::ExternalBackup::open(path)
+                    })
+                    .transpose()?;
                 let entropy = entropy.read(current.prf.unwrap_or(Prf::Sha512).into())?;
                 let secrets = passwords(
                     self.passwords_stdin,
                     self.credentials_stdin,
                     &["Backup password: "],
                 )?;
-                headers::restore_with_entropy(
-                    current.target(&volume),
-                    from.as_deref(),
+                headers::restore_collecting_entropy(
+                    target,
+                    external.as_ref(),
                     &current.credentials(&secrets[0]),
-                    entropy,
+                    || Ok(entropy),
                 )
+                .map(|_| ())
             }
             Action::Change {
                 volume,
@@ -211,6 +248,7 @@ impl Headers {
                 wipe_passes,
                 entropy,
             } => {
+                let target = current.select_target(&volume)?;
                 let entropy = entropy.read(current.prf.unwrap_or(Prf::Sha512).into())?;
                 let mut prompts = vec!["Current volume password: "];
                 if !keep_password {
@@ -245,7 +283,6 @@ impl Headers {
                     prf: new_prf,
                     keyfiles,
                 };
-                let target = current.target(&volume);
                 let old = current.credentials(&secrets[0]);
                 if review_pim {
                     let prf = headers::review_change_pim(target, &old, &new)?;
