@@ -328,13 +328,17 @@ struct HeaderToolForm {
                 throw HeaderToolError("Enter at least one header overwrite pass.")
             }
             args += ["--wipe-passes", String(passes)] + next.options(prefix: "new-")
-            secrets.append(try next.secret(effectiveKeyfiles: keys, defaultPIM: usesNewKDFDefaultPIM ? 0 : secrets[0].pim))
+            let newSecret = try next.secret(effectiveKeyfiles: keys, defaultPIM: usesNewKDFDefaultPIM ? 0 : secrets[0].pim)
+            secrets.append(newSecret)
+            if reviewPIM {
+                args.append("--review-pim")
+                let keepsPasswordAndPIM = secrets[0].password.utf8.elementsEqual(newSecret.password.utf8)
+                    && secrets[0].pim == newSecret.pim
+                let detectsCurrentKDF = current.prf.isEmpty && (next.prf.isEmpty || keepsPasswordAndPIM)
+                usedKeyfiles = detectsCurrentKDF ? current.keyfiles : []
+            }
         }
         args.append("--credentials-stdin")
-        if reviewPIM {
-            args.append("--review-pim")
-            usedKeyfiles = current.prf.isEmpty && replacement.prf.isEmpty ? current.keyfiles : []
-        }
         return HeaderToolRequest(arguments: args, input: try JSONEncoder().encode(secrets)) { [usedKeyfiles] in
             try VolumeKeyfiles.authorization(for: usedKeyfiles, pin: tokenPIN)
         }

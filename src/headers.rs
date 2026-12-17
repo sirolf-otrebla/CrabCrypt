@@ -27,6 +27,20 @@ pub struct Credentials<'a> {
     pub keyfiles: &'a [PathBuf],
 }
 
+impl Credentials<'_> {
+    fn keeps_password_and_pim(&self, current: &Self) -> bool {
+        self.password == current.password && self.pim == current.pim
+    }
+
+    fn validate_change(&self, current: &Self, current_prf: Prf) -> io::Result<Prf> {
+        let prf = self.prf.unwrap_or(current_prf);
+        if !self.keeps_password_and_pim(current) || prf != current_prf {
+            super::validate_new_pim(self.password, self.pim, prf)?;
+        }
+        Ok(prf)
+    }
+}
+
 struct UserKey {
     password: Zeroizing<Vec<u8>>,
     pim: u32,
@@ -519,15 +533,18 @@ pub fn review_change_pim(
     old: &Credentials<'_>,
     new: &Credentials<'_>,
 ) -> io::Result<Prf> {
-    let prf = match new.prf.or(old.prf) {
-        Some(prf) => prf,
-        None => on_host(target, Access::ReadOnly, |source| {
+    let current_prf = match (old.prf, new.prf) {
+        (Some(prf), _) => prf,
+        (None, Some(prf)) if !new.keeps_password_and_pim(old) => {
+            super::validate_new_pim(new.password, new.pim, prf)?;
+            return Ok(prf);
+        }
+        _ => on_host(target, Access::ReadOnly, |source| {
             let user = UserKey::from(old, None)?;
             Ok(from_group(source, 0, &user)?.prf)
         })?,
     };
-    super::validate_new_pim(new.password, new.pim, prf)?;
-    Ok(prf)
+    new.validate_change(old, current_prf)
 }
 
 /// Changes only the unlocked volume's header credentials. Each pass uses a
@@ -548,14 +565,10 @@ pub fn change_with_entropy(
     passes: NonZeroU32,
     mut entropy: Entropy,
 ) -> io::Result<()> {
-    let keeps_password_and_pim = old.password == new.password && old.pim == new.pim;
     on_host(target, Access::ReadWrite, |source| {
-        let old = UserKey::from(old, None)?;
-        let header = from_group(source, 0, &old)?;
-        let prf = new.prf.unwrap_or(header.prf);
-        if !keeps_password_and_pim || prf != header.prf {
-            super::validate_new_pim(new.password, new.pim, prf)?;
-        }
+        let current_key = UserKey::from(old, None)?;
+        let header = from_group(source, 0, &current_key)?;
+        new.validate_change(old, header.prf)?;
         let new = UserKey::from(new, source.container_identity()?)?;
         let slot = header.slot();
         let embedded = header
@@ -564,7 +577,7 @@ pub fn change_with_entropy(
             .has_backup_header()
             .then(|| source.len() - GROUP);
         if let Some(base) = embedded {
-            matches_slot(source, base, &old, &header)?;
+            matches_slot(source, base, &current_key, &header)?;
         }
         for offset in embedded
             .map(|base| base + slot)
@@ -613,6 +626,15 @@ mod tests {
             keyfiles: &[keyfile],
             ..current
         };
+        assert_eq!(review_change_pim(target, &current, &added)?, Prf::Sha512);
+        let auto = Credentials {
+            prf: None,
+            ..current
+        };
+        for prf in [None, Some(Prf::Sha512)] {
+            let replacement = Credentials { prf, ..added };
+            assert_eq!(review_change_pim(target, &auto, &replacement)?, Prf::Sha512);
+        }
         change(target, &current, &added, NonZeroU32::MIN)?;
         for backup in [false, true] {
             let options = crate::OpenOptions {
@@ -636,6 +658,8 @@ mod tests {
                 ..added
             },
         ] {
+            let review = review_change_pim(target, &added, &changed).unwrap_err();
+            assert_eq!(review.kind(), ErrorKind::InvalidInput);
             let rejected = change(target, &added, &changed, NonZeroU32::MIN).unwrap_err();
             assert_eq!(rejected.kind(), ErrorKind::InvalidInput);
             assert_eq!(fs::read(&path)?, before);
