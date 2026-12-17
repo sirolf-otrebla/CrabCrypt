@@ -45,6 +45,14 @@ struct HeaderToolsTests {
             preconditionFailure("Accepted a recycled disk path")
         } catch { precondition(error.localizedDescription.contains("changed")) }
 
+        form.action = .restore
+        let reviewed = try form.request(currentID: { _ in 123 })
+        precondition(reviewed.arguments.contains("--device-id"))
+        do {
+            _ = try form.request(currentID: { _ in 321 })
+            preconditionFailure("Accepted a different disk at restore confirmation")
+        } catch { precondition(error.localizedDescription.contains("changed")) }
+
         form = HeaderToolForm(action: .change, target: target)
         form.current.password = "old"
         form.current.pim = "30"
@@ -267,7 +275,17 @@ struct HeaderToolsTests {
         try await run(repair)
         repair.current = original
         repair.externalRestore = true
-        repair.restoreFile = backup
+        repair.restoreFile = try HeaderBackupSource(selecting: backup)
+        guard case .container(let volume, _) = target else { preconditionFailure("Expected a file") }
+        let before = try Data(contentsOf: volume)
+        let approved = backup.appendingPathExtension("approved")
+        try FileManager.default.moveItem(at: backup, to: approved)
+        try saved.write(to: backup)
+        try await run(repair, shouldFail: true)
+        precondition(session.message?.contains("backup was replaced") == true)
+        let unchangedVolume = try Data(contentsOf: volume)
+        precondition(unchangedVolume == before)
+        repair.restoreFile = try HeaderBackupSource(selecting: backup)
         try await run(repair)
         repair.externalRestore = false
         try await run(repair)
