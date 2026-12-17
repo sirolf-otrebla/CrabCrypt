@@ -14,7 +14,7 @@ On a disposable physical drive, check the access prompt and unlock in both read-
 
 ## 3. Recover existing volumes
 
-Test wrong passwords and cancellation during recovery. Replace a selected device before confirming the operation and check that the replacement remains unchanged. After restoring a header or changing credentials, verify the original files and requested backup in both apps. Cover V1 and V2 containers, hidden volumes and inactive Windows partitions. (M07, M08, C07–C10)
+Repeat the recovery checks in the foreground app and on disposable physical media. Cancel before confirming changes. Replace a selected drive before confirming and verify that the replacement remains unchanged. The automated checks used simulated device IDs and disk images. After repair or credential changes, reopen the original files in both apps. Include inactive Windows partitions. (M07, M08, C07–C10)
 
 Check hidden volume creation on APFS containers with tree-backed checkpoints and on Fusion drives. Compare which layouts each app accepts and verify that the outer files survive. (C04)
 
