@@ -46,6 +46,11 @@ struct BackgroundTests {
         preferences.options.idleMinutes = 1
         preferences.options.forceAutomaticEject = false
         precondition(BackgroundPreferences(defaults: defaults).options == preferences.options)
+        // The pre-sleep settings above encode without the new opt-in key.
+        let legacy = BackgroundPreferences(defaults: defaults).options
+        precondition(legacy.ejectWhenIdle && !legacy.ejectWhenSleeping && !legacy.forceAutomaticEject)
+        preferences.options.ejectWhenSleeping = true
+        precondition(BackgroundPreferences(defaults: defaults).options.ejectWhenSleeping)
         var updates = 0
         let observation = preferences.objectWillChange.sink { updates += 1 }
         preferences.options.enabled = false
@@ -140,6 +145,7 @@ struct BackgroundTests {
         try await lateWriteOnQuit()
         try await failedWriteDuringQuit()
         try await quitReportsIncompleteEject()
+        try await checkSystemSleep()
         try await cancelInventoryReadDuringQuit()
         try await waitForCommittedEjectDuringQuit()
         try activeProtectionWarnings()
@@ -177,6 +183,41 @@ struct BackgroundTests {
         menuVisible = false
         await checkExit()
         precondition(exits == 1)
+    }
+
+    @MainActor private static func checkSystemSleep() async throws {
+        var settings = BackgroundOptions()
+        settings.ejectWhenQuitting = false
+        let volume = try row(slot: 8, id: "sleep")
+        var events = [String]()
+        let controller = BackgroundController(snapshot: { verbose in
+            precondition(!verbose)
+            return [volume]
+        }, eject: { _, force in
+            events.append(force ? "forced" : "normal")
+        }, beforeAutomaticEject: { events.append("clear") })
+        try await controller.ejectForSleep(options: settings, mayContinue: { true })
+        precondition(events.isEmpty)
+        settings.ejectWhenSleeping = true
+        let monitor = SystemSleepMonitor { [settings] in
+            do { try await controller.ejectForSleep(options: settings, mayContinue: { true }) }
+            catch { preconditionFailure(error.localizedDescription) }
+        }
+        monitor.handlePowerMessage(SystemSleepMonitor.canSystemSleep) { events.append("allow") }
+        precondition(events == ["allow"])
+        monitor.handlePowerMessage(SystemSleepMonitor.systemWillSleep) { events.append("ack") }
+        await monitor.finishPendingSleep()
+        precondition(events == ["allow", "clear", "normal", "ack"])
+
+        var writing = false
+        let busy = BackgroundController(snapshot: { _ in [volume] }, eject: { _, force in
+            precondition(!writing && !force)
+            throw Busy()
+        }, waitForRetry: { writing = true })
+        do {
+            try await busy.ejectForSleep(options: settings, mayContinue: { !writing })
+            preconditionFailure("An import starting during a sleep retry must block automatic eject.")
+        } catch { precondition(writing && error.localizedDescription.contains("before sleep")) }
     }
 
     @MainActor private static func cancelInventoryReadDuringQuit() async throws {

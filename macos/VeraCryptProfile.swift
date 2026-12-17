@@ -129,6 +129,7 @@ struct VeraCryptProfile {
         options.showOpenItems = enabled("BackgroundTaskMenuOpenItemsEnabled", defaultValue: true)
         options.showEjectItems = enabled("BackgroundTaskMenuDismountItemsEnabled", defaultValue: true)
         options.ejectWhenQuitting = enabled("DismountOnLogOff", defaultValue: true)
+        options.ejectWhenSleeping = enabled("DismountOnPowerSaving")
         options.ejectWhenIdle = enabled("DismountOnInactivity")
         options.forceAutomaticEject = enabled("ForceAutoDismount", defaultValue: true)
         options.idleMinutes = idleMinutes
@@ -222,6 +223,7 @@ struct VeraCryptProfile {
             ("BackgroundTaskMenuOpenItemsEnabled", options.showOpenItems),
             ("BackgroundTaskMenuDismountItemsEnabled", options.showEjectItems),
             ("DismountOnLogOff", options.ejectWhenQuitting),
+            ("DismountOnPowerSaving", options.ejectWhenSleeping),
             ("DismountOnInactivity", options.ejectWhenIdle),
             ("ForceAutoDismount", options.forceAutomaticEject),
             ("SaveHistory", history.enabled),

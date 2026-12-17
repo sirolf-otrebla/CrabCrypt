@@ -60,6 +60,7 @@ struct VeraCryptProfileTests {
         <config key="MaxVolumeIdleTime">30</config>
         <config key="DismountOnInactivity">1</config>
         <config key="DismountOnLogOff">0</config>
+        <config key="DismountOnPowerSaving">1</config>
         <config key="ForceAutoDismount">0</config>
         <config key="CloseBackgroundTaskOnNoVolumes">0</config>
         <config key="BackgroundTaskMenuMountItemsEnabled">0</config>
@@ -98,7 +99,7 @@ struct VeraCryptProfileTests {
         let options = BackgroundPreferences(defaults: defaults).options
         try check(options.enabled && options.idleMinutes == 30 && options.ejectWhenIdle && !options.exitWhenEmpty &&
                   !options.forceAutomaticEject && !options.showFavoriteItems && !options.showOpenItems &&
-                  !options.showEjectItems && !options.ejectWhenQuitting,
+                  !options.showEjectItems && !options.ejectWhenQuitting && options.ejectWhenSleeping,
                   "Background preferences differed from the profile.")
         try check(profile.allowsWindowSharing && WindowPrivacy(defaults: defaults, arguments: []).disableScreenProtection,
                   "The window preference was lost.")
