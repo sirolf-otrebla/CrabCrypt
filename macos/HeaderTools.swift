@@ -455,10 +455,15 @@ final class HeaderToolsSession: ObservableObject {
             case .restore: "Restored the volume header."
             case .change: "Updated the volume credentials. Use the new credentials the next time you unlock it."
             }
-            Task {
+            Task { [action = form.action] in
                 do {
-                    _ = try await job.execute(with: helper)
-                    message = completed
+                    let output = try await job.execute(with: helper)
+                    if action == .backup && !output.isEmpty {
+                        let notice = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                        message = "\(completed)\n\(notice)"
+                    } else {
+                        message = completed
+                    }
                 } catch { showError(error) }
                 running = nil
             }
@@ -568,7 +573,7 @@ struct HeaderToolsView: View {
             return "\(volume)\n\n\(change)"
         }
         if form.externalRestore, let source = form.restoreFile {
-            return "\(volume)\n\nBackup file: \(source.path)\n\nBoth header copies will be replaced. A backup from another volume can make this volume inaccessible."
+            return "\(volume)\n\nBackup file: \(source.path)\n\nThe matching primary header and its embedded copy, if present, will be replaced. A backup from another volume can make this volume inaccessible."
         }
         return "\(volume)\n\nThe embedded backup will replace the matching primary header."
     }
