@@ -34,6 +34,8 @@ struct BackgroundTests {
         windows.closed(2)
         precondition(windows.inBackground)
 
+        try await checkLastEjectWithMenuOpen()
+
         let suite = "local.crabcrypt.background.tests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -124,6 +126,38 @@ struct BackgroundTests {
         try activeProtectionWarnings()
         try await workerArguments()
         print("Background settings, window close, inactive volumes, guarded quit and busy workers passed.")
+    }
+
+    @MainActor private static func checkLastEjectWithMenuOpen() async throws {
+        var windows = BackgroundWindows<Int>()
+        var menuVisible = false
+        windows.menuIsVisible = { menuVisible }
+        windows.opened(1)
+        windows.closed(1)
+        var mounted = [try row(slot: 1, id: "last")]
+        var exits = 0
+        var openDuringSnapshot = false
+        let monitor = BackgroundController(snapshot: { _ in
+            if openDuringSnapshot { menuVisible = true }
+            return mounted
+        }, eject: { _, _ in preconditionFailure("Closing the window ejected the volume") })
+        let checkExit: @MainActor () async -> Void = {
+            await monitor.tick(options: { BackgroundOptions() }, inBackground: { windows.inBackground },
+                               busy: { false }, mayExit: { true }, exit: { exits += 1 },
+                               reportList: { _ in preconditionFailure() }, reportEject: { _ in preconditionFailure() })
+        }
+        await checkExit()
+        precondition(exits == 0)
+        mounted.removeAll()
+        openDuringSnapshot = true
+        await checkExit()
+        precondition(menuVisible && exits == 0 && !windows.inBackground)
+        openDuringSnapshot = false
+        await checkExit()
+        precondition(exits == 0)
+        menuVisible = false
+        await checkExit()
+        precondition(exits == 1)
     }
 
     @MainActor private static func cancelInventoryReadDuringQuit() async throws {

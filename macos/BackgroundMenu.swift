@@ -7,6 +7,7 @@ struct BackgroundMenu: View {
     @ObservedObject var manager: VolumeManager
     @ObservedObject var favoriteMountBatch: FavoriteMountBatch
     let onMountFavorites: @MainActor (FavoriteVolume?) -> Void
+    let onMenuView: @MainActor (NSView) -> Void
     let onShowHide: () -> Void
     let onSettings: () -> Void
     let operationsBusy: () -> Bool
@@ -22,7 +23,7 @@ struct BackgroundMenu: View {
         }
         .frame(width: 360)
         .frame(maxHeight: 460)
-        .background(MenuPanelObserver { window in
+        .background(MenuPanelObserver(onCreate: onMenuView) { window in
             hasVisibleWindow = !NSApp.isHidden && NSApp.windows.contains {
                 $0 !== window && $0.canBecomeMain && $0.styleMask.contains(.titled) && $0.isVisible && !$0.isMiniaturized
             }
@@ -77,6 +78,7 @@ struct BackgroundMenu: View {
             if let error = manager.listError { Text(error).foregroundStyle(.red) }
             Divider()
             action("Settings…", onSettings)
+            action("Quit CrabCrypt") { NSApp.terminate(nil) }
         }
         .buttonStyle(.borderless)
         .padding(8)
@@ -139,6 +141,7 @@ struct BackgroundMenu: View {
 
 // MenuBarExtra retains its panel between visits. Refresh when the actual panel becomes visible.
 private struct MenuPanelObserver: NSViewRepresentable {
+    let onCreate: @MainActor (NSView) -> Void
     let onShow: @MainActor (NSWindow) async -> Void
 
     final class ObserverView: NSView {
@@ -161,6 +164,7 @@ private struct MenuPanelObserver: NSViewRepresentable {
 
     func makeNSView(context: Context) -> ObserverView {
         let view = ObserverView()
+        onCreate(view)
         view.onShow = onShow
         return view
     }
