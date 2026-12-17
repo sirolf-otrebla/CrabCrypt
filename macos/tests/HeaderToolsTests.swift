@@ -261,6 +261,17 @@ struct HeaderToolsTests {
         form.wipePasses = "1"
         try await run(form)
         try await checkLivePIMReview(target: target, helper: helper, password: form.replacement.password)
+        var keys = HeaderToolForm(action: .change, changeMode: .keyfiles, target: target, current: form.replacement)
+        keys.wipePasses = "1"
+        for name in ["first keyfile", "replacement keyfile"] {
+            let file = backup.deletingLastPathComponent().appendingPathComponent(name)
+            try Data(name.utf8).write(to: file)
+            keys.replacement.keyfiles = [.local(file)]
+            try await run(keys)
+            keys.current.keyfiles = keys.replacement.keyfiles
+        }
+        keys.changeMode = .removeAllKeyfiles
+        try await run(keys)
         var repair = HeaderToolForm(action: .restore, target: target, current: original)
         try await run(repair, shouldFail: true)
         repair.current.password = form.replacement.password
