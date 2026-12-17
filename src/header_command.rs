@@ -171,13 +171,19 @@ impl Headers {
                 };
                 #[cfg(not(target_os = "macos"))]
                 let destination = BackupDestination::new(&destination);
-                headers::backup_to(
+                let report = headers::BackupReport::save_headers(
                     current.target(&volume),
                     destination,
                     &current.credentials(&secrets[0]),
                     hidden.as_ref(),
                     entropy,
-                )
+                )?;
+                if report.used_embedded {
+                    println!(
+                        "A primary header could not be opened. The backup used its embedded copy. The volume itself is unchanged."
+                    );
+                }
+                Ok(())
             }
             Action::Restore {
                 volume,

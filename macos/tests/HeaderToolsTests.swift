@@ -236,6 +236,7 @@ struct HeaderToolsTests {
 
         var form = HeaderToolForm(target: target, backupDestination: try HeaderBackupDestination(selecting: backup), current: original)
         try await run(form)
+        precondition(session.message?.contains("embedded copy") == false)
         let saved = try Data(contentsOf: backup)
         precondition(saved.count == 131_072)
         try await run(form, shouldFail: true)
@@ -250,10 +251,21 @@ struct HeaderToolsTests {
         guard try Data(contentsOf: backup) == unselected, try Data(contentsOf: moved) == saved else {
             throw HeaderToolError("A changed backup destination lost one of its existing files.")
         }
+        guard case .container(let source, _) = target else { preconditionFailure("Expected a file container") }
+        var damaged = try Data(contentsOf: source)
+        damaged.resetBytes(in: 0..<65_536)
+        try damaged.write(to: source)
         form.backupDestination = try HeaderBackupDestination(selecting: backup)
         try await run(form)
+        precondition(session.message?.contains("embedded copy") == true)
+        guard try Data(contentsOf: source) == damaged else {
+            throw HeaderToolError("Saving an external backup changed the damaged volume.")
+        }
         let replacement = try Data(contentsOf: backup)
         precondition(replacement.count == saved.count && replacement != saved)
+        try await run(HeaderToolForm(action: .restore, target: target, current: original))
+        let repaired = try Data(contentsOf: source)
+        precondition(repaired.dropFirst(65_536) == damaged.dropFirst(65_536))
         form = HeaderToolForm(action: .change, target: target, current: original)
         form.replacement.password = "new fixture test password"
         form.confirmPassword = form.replacement.password
