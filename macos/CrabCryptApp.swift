@@ -464,6 +464,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         window.canBecomeMain && window.styleMask.contains(.titled)
     }
 
+    func observeMenuView(_ view: NSView) {
+        backgroundWindows.menuIsVisible = { [weak view] in view?.window?.isVisible == true }
+    }
+
     func showOrHide(using open: OpenWindowAction) {
         let visible = NSApp.orderedWindows.filter { isDocumentWindow($0) && $0.isVisible && !$0.isMiniaturized }
         guard !NSApp.isHidden, !visible.isEmpty else {
@@ -655,6 +659,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 if backgroundExit == .emptyRegistry {
                     let volumes = try await volumeManager.snapshot(verbose: false)
                     guard volumes.isEmpty, backgroundWindows.inBackground, !sessions.hasPendingWork,
+                          sessions.existingWorkspace(where: { $0.mount.phase == .mounted }) == nil,
                           !hasPendingExitReports, allowsBackgroundExit() else { reply(false); return }
                 } else if settings.ejectWhenQuitting {
                     guard try await background.ejectForQuit(force: settings.forceAutomaticEject,
@@ -852,6 +857,7 @@ private struct BackgroundMenuContent: View {
         BackgroundMenu(preferences: .shared, favorites: delegate.favorites, manager: delegate.volumeManager,
                        favoriteMountBatch: delegate.favoriteMountBatch,
                        onMountFavorites: { delegate.mountFavorites($0, using: environment.openWindow, dismiss: environment.dismissWindow) },
+                       onMenuView: delegate.observeMenuView,
                        onShowHide: { delegate.showOrHide(using: environment.openWindow) }, onSettings: {
                            environment.openSettings()
                            NSApp.activate(ignoringOtherApps: true)
