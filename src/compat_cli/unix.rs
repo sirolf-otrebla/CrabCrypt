@@ -154,6 +154,10 @@ pub(super) fn run(mut cli: TextCli) -> io::Result<()> {
         if cli.explore && explore_existing(&cli, &path)? {
             return Ok(());
         }
+        // Reject duplicate text mounts before prompting. The worker still claims the
+        // opened file atomically in case another process mounts it during unlock.
+        #[cfg(target_os = "macos")]
+        crate::sessions::Reservation::check_container_available(&path)?;
         if !cli.non_interactive
             && cli.mount_point.is_none()
             && cli.mount_filesystem()? == MountFilesystem::Automatic
