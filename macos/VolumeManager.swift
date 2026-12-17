@@ -220,8 +220,7 @@ final class VolumeManager: ObservableObject {
     }
 
     private func removeEjectedVolume(_ id: ListedVolume.ID) {
-        guard refreshing else { return }
-        ejectedDuringRefresh.insert(id)
+        if refreshing { ejectedDuringRefresh.insert(id) }
         volumes.removeAll { $0.id == id }
         if selectedVolumeID == id { selectedVolumeID = nil }
     }
