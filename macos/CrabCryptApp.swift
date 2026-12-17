@@ -83,6 +83,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     )
 
+    private lazy var sleepMonitor = SystemSleepMonitor { [weak self] in
+        guard let self, !self.quitPending else { return }
+        do {
+            try await self.background.ejectForSleep(options: BackgroundPreferences.shared.options) {
+                self.activeTool == nil && self.sessions.writingWorkspaceID == nil && !self.volumeManager.isEjecting()
+            }
+        } catch {
+            self.reportBackgroundEjectError(error.localizedDescription)
+        }
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         WindowPrivacy.shared.start()
         if startsInBackground { backgroundWindows.hideFromMenu() }
@@ -96,6 +107,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         sessions.reportBackgroundEjectError = { [weak self] error in self?.reportBackgroundEjectError(error) }
         volumeManager.onProtectionWarning = { [weak self] in self?.showProtectionWarnings() }
         observeActiveProtection()
+        let preferences = BackgroundPreferences.shared
+        preferences.sleepMonitoringAvailable = sleepMonitor.startMonitoring()
+        if !preferences.sleepMonitoringAvailable && preferences.options.ejectWhenSleeping {
+            reportBackgroundEjectError("CrabCrypt couldn’t monitor system sleep for automatic eject.")
+        }
         for window in documentWindows where window.isVisible || window.isMiniaturized {
             backgroundWindows.opened(ObjectIdentifier(window))
         }
@@ -651,6 +667,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 await combinedDeviceStage?.scan.cancelAndWait()
                 combinedDeviceStage?.scan.continueToFavorites()
                 await favoriteMountBatch.cancelAndWait()
+                await sleepMonitor.finishPendingSleep()
                 await background.finishCurrentCheck()
                 if backgroundExit == .emptyRegistry {
                     let volumes = try await volumeManager.snapshot(verbose: false)
@@ -676,6 +693,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sleepMonitor.stopMonitoring()
         volumeManager.cancelInventoryRefresh()
         if let protectionNotificationToken { _ = notify_cancel(protectionNotificationToken) }
         sessions.cancelMountCommands()

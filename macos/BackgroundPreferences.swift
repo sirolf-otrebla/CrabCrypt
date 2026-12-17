@@ -7,6 +7,12 @@ struct BackgroundOptions: Codable, Equatable {
     var showOpenItems = true
     var showEjectItems = true
     var ejectWhenQuitting = true
+    // Older preference files omit this opt-in setting.
+    private var sleepEject: Bool?
+    var ejectWhenSleeping: Bool {
+        get { sleepEject == true }
+        set { sleepEject = newValue ? true : nil }
+    }
     var ejectWhenIdle = false
     var idleMinutes = 60
     var forceAutomaticEject = true
@@ -19,6 +25,7 @@ final class BackgroundPreferences: ObservableObject {
     private static let key = "backgroundOptions"
     private var backgroundEnabledBeforeLaunch: Bool?
     @Published private var currentOptions: BackgroundOptions
+    @Published var sleepMonitoringAvailable = true
 
     var options: BackgroundOptions {
         get { currentOptions }
@@ -86,7 +93,9 @@ struct BackgroundSettings: View {
                 }.disabled(!preferences.options.enabled)
             }
             Section("Automatic eject") {
-                Toggle("Eject volumes when CrabCrypt quits", isOn: $preferences.options.ejectWhenQuitting)
+                Toggle("Eject volumes on quit, logout or shutdown", isOn: $preferences.options.ejectWhenQuitting)
+                Toggle("Eject volumes when this Mac sleeps", isOn: $preferences.options.ejectWhenSleeping)
+                    .disabled(!preferences.sleepMonitoringAvailable)
                 Toggle("Eject volumes after inactivity", isOn: $preferences.options.ejectWhenIdle)
                     .disabled(!preferences.options.enabled)
                 if preferences.options.ejectWhenIdle {

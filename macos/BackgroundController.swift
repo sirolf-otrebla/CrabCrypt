@@ -1,4 +1,6 @@
 import Foundation
+import IOKit
+import IOKit.pwr_mgt
 
 @MainActor
 final class BackgroundController {
@@ -70,6 +72,15 @@ final class BackgroundController {
         if checking { await withCheckedContinuation { checkCompletion = $0 } }
     }
 
+    func ejectForSleep(options: BackgroundOptions, mayContinue: () -> Bool) async throws {
+        guard options.ejectWhenSleeping else { return }
+        guard try await ejectForQuit(force: options.forceAutomaticEject, mayContinue: mayContinue) else {
+            throw NSError(domain: "CrabCrypt", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "CrabCrypt was busy and couldn’t finish ejecting volumes before sleep."
+            ])
+        }
+    }
+
     // VeraCrypt gives busy files four seconds to close before its final quit attempt.
     @discardableResult
     func ejectForQuit(force: Bool, mayContinue: () -> Bool = { true }) async throws -> Bool {
@@ -118,5 +129,62 @@ final class BackgroundController {
                           userInfo: [NSLocalizedDescriptionKey: finalErrors.joined(separator: "\n")])
         }
         return true
+    }
+}
+
+// Give the worker time to flush and detach before acknowledging system sleep.
+@MainActor
+final class SystemSleepMonitor {
+    // IOKit/IOMessage.h defines these through macros unavailable in Swift.
+    static let canSystemSleep: UInt32 = 0xe000_0270
+    static let systemWillSleep: UInt32 = 0xe000_0280
+
+    private var service: io_connect_t = 0
+    private var port: IONotificationPortRef?
+    private var notifier: io_object_t = 0
+    private var pendingSleep: Task<Void, Never>?
+    private let prepareForSleep: @MainActor () async -> Void
+
+    init(prepareForSleep: @escaping @MainActor () async -> Void) {
+        self.prepareForSleep = prepareForSleep
+    }
+
+    func startMonitoring() -> Bool {
+        service = IORegisterForSystemPower(Unmanaged.passUnretained(self).toOpaque(), &port, { ref, _, message, argument in
+            let monitor = Unmanaged<SystemSleepMonitor>.fromOpaque(ref!).takeUnretainedValue()
+            let id = Int(bitPattern: argument)
+            MainActor.assumeIsolated {
+                monitor.handlePowerMessage(message) { IOAllowPowerChange(monitor.service, id) }
+            }
+        }, &notifier)
+        guard service != 0 else { return false }
+        IONotificationPortSetDispatchQueue(port, .main)
+        return true
+    }
+
+    func handlePowerMessage(_ message: UInt32, acknowledge: @escaping () -> Void) {
+        switch message {
+        case Self.canSystemSleep:
+            acknowledge()
+        case Self.systemWillSleep:
+            pendingSleep = Task {
+                await prepareForSleep()
+                acknowledge()
+                pendingSleep = nil
+            }
+        default:
+            break
+        }
+    }
+
+    func finishPendingSleep() async {
+        await pendingSleep?.value
+    }
+
+    func stopMonitoring() {
+        guard service != 0 else { return }
+        IODeregisterForSystemPower(&notifier)
+        IOServiceClose(service)
+        IONotificationPortDestroy(port)
     }
 }
