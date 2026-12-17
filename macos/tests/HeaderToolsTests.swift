@@ -294,6 +294,37 @@ struct HeaderToolsTests {
         try await run(repair)
         repair.externalRestore = false
         try await run(repair)
+        try await checkHiddenRecovery(directory: backup.deletingLastPathComponent()) { try await run($0) }
+    }
+
+    @MainActor static func checkHiddenRecovery(directory: URL, perform: (HeaderToolForm) async throws -> Void) async throws {
+        let volume = directory.appendingPathComponent("outer-hidden.hc")
+        let backup = directory.appendingPathComponent("both-headers")
+        let original = try Data(contentsOf: URL(fileURLWithPath: "tests/fixtures/outer-hidden.hc"))
+        try original.write(to: volume)
+        let target = try HeaderTarget.container(at: volume)
+        let hidden = HeaderCredentials(password: "crabcrypt-hidden-test-password", pim: "2", prf: "sha256")
+        let outer = HeaderCredentials(password: "crabcrypt-outer-test-password", pim: "1", prf: "sha512")
+        try await perform(HeaderToolForm(target: target, backupDestination: try HeaderBackupDestination(selecting: backup),
+                                         includeHidden: true, current: outer, hidden: hidden))
+
+        let slot = 65_536
+        let primary = slot..<(2 * slot)
+        let embedded = (original.count - slot)..<original.count
+        for external in [false, true] {
+            var damaged = original
+            damaged.resetBytes(in: primary)
+            if external { damaged.resetBytes(in: embedded) }
+            try damaged.write(to: volume)
+            try await perform(HeaderToolForm(action: .restore, target: target, restoreFile: external ? backup : nil,
+                                             externalRestore: external, current: hidden))
+            let restored = try Data(contentsOf: volume)
+            precondition(restored.count == original.count)
+            precondition(restored[..<slot] == original[..<slot])
+            precondition(restored[primary.upperBound..<embedded.lowerBound] == original[primary.upperBound..<embedded.lowerBound])
+            precondition(restored[primary] != damaged[primary])
+            precondition((restored[embedded] != damaged[embedded]) == external)
+        }
     }
 
     @MainActor static func checkLivePIMReview(target: HeaderTarget, helper: URL, password: String) async throws {

@@ -132,6 +132,17 @@ fn external_backup_recovers_both_credentials_after_both_header_groups_are_lost()
         );
         assert_ne!(after_both[at..at + 64], saved[at..at + 64]);
     }
+
+    // A subsequent hidden-only repair must work with just its embedded copy.
+    let mut damaged = after_both;
+    damaged[SLOT..GROUP].fill(0);
+    fs::write(&path, &damaged).unwrap();
+    headers::restore(target, None, &HIDDEN).unwrap();
+    let repaired = fs::read(&path).unwrap();
+    assert!(repaired[..SLOT] == damaged[..SLOT]);
+    assert!(repaired[GROUP..] == damaged[GROUP..]);
+    assert!(plaintext(&path, &HIDDEN, false) == hidden);
+    assert!(plaintext(&path, &OUTER, false) == normal);
 }
 
 #[test]
