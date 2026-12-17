@@ -606,6 +606,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let backgroundExit = self.backgroundExit
         self.backgroundExit = nil
         let settings = BackgroundPreferences.shared.options
+        let forceEject = settings.allowsForcedEjectOnQuit(automaticExit: backgroundExit != nil,
+                                                           event: NSAppleEventManager.shared().currentAppleEvent)
         let show: (UUID) -> Void = { id in
             let window = self.sessions.existingWorkspace { $0.id == id }?.selection.window ?? .volume
             self.openWindow?(id: window.rawValue, value: id)
@@ -657,7 +659,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard volumes.isEmpty, backgroundWindows.inBackground, !sessions.hasPendingWork,
                           !hasPendingExitReports, allowsBackgroundExit() else { reply(false); return }
                 } else if settings.ejectWhenQuitting {
-                    guard try await background.ejectForQuit(force: settings.forceAutomaticEject,
+                    guard try await background.ejectForQuit(force: forceEject,
                         mayContinue: { mayQuit() && !self.autoMountDevices.scanning }) else { reply(false); return }
                 }
             } catch {

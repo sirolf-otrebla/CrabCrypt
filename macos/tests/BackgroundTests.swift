@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -113,8 +114,26 @@ struct BackgroundTests {
         await tick(background: true)
         precondition(exits == 2)
 
+        let defaultsForQuit = BackgroundOptions()
+        let manualForce = defaultsForQuit.allowsForcedEjectOnQuit(automaticExit: false, event: nil)
+        precondition(!manualForce)
+        precondition(defaultsForQuit.allowsForcedEjectOnQuit(automaticExit: true, event: nil))
+        precondition(!preferences.options.allowsForcedEjectOnQuit(automaticExit: true, event: nil))
+        try await quit(force: manualForce)
+        for attribute in [false, true] {
+            let quitEvent = NSAppleEventDescriptor(eventClass: kCoreEventClass, eventID: kAEQuitApplication,
+                                                   targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+                                                   transactionID: AETransactionID(kAnyTransactionID))
+            precondition(!defaultsForQuit.allowsForcedEjectOnQuit(automaticExit: false, event: quitEvent))
+            for reason in [kAEReallyLogOut, kAEShutDown, kAERestart] {
+                let descriptor = NSAppleEventDescriptor(enumCode: reason)
+                if attribute { quitEvent.setAttribute(descriptor, forKeyword: kAEQuitReason) }
+                else { quitEvent.setParam(descriptor, forKeyword: kAEQuitReason) }
+                precondition(defaultsForQuit.allowsForcedEjectOnQuit(automaticExit: false, event: quitEvent))
+                precondition(!preferences.options.allowsForcedEjectOnQuit(automaticExit: false, event: quitEvent))
+            }
+        }
         try await quit(force: true)
-        try await quit(force: false)
         try await reusedSlotOnQuit()
         try await lateWriteOnQuit()
         try await failedWriteDuringQuit()
@@ -222,11 +241,12 @@ struct BackgroundTests {
         var time = 0.0
         var attempts = [(id: String, force: Bool)]()
         var wipes = 0
+        var fileOpen = true
         var rows = [try row(slot: 2, id: "ready"), try row(slot: 3, id: "busy")]
         let monitor = BackgroundController(snapshot: { _ in rows }, eject: { volume, forced in
-            precondition(wipes == 1, "The quit eject started before clearing credentials.")
+            precondition(wipes == (fileOpen ? 1 : 2), "The quit eject started before clearing credentials.")
             attempts.append((volume.id, forced))
-            if volume.id == "busy" && !forced { throw Busy() }
+            if volume.id == "busy" && fileOpen && !forced { throw Busy() }
             rows.removeAll { $0.id == volume.id }
         }, now: { time }, waitForRetry: { time += 0.5 }, beforeAutomaticEject: { wipes += 1 })
         do {
@@ -237,6 +257,12 @@ struct BackgroundTests {
         }
         precondition(attempts.filter { $0.id == "ready" }.count == 1 && time == 4 && wipes == 1)
         precondition(attempts.dropLast().allSatisfy { !$0.force } && attempts.last?.force == force)
+        if !force {
+            fileOpen = false
+            attempts.removeAll()
+            let allowed = try await monitor.ejectForQuit(force: force)
+            precondition(allowed && rows.isEmpty && attempts.map(\.id) == ["busy"] && !attempts[0].force)
+        }
     }
 
     @MainActor private static func reusedSlotOnQuit() async throws {

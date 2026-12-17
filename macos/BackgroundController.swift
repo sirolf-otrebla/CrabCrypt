@@ -1,4 +1,18 @@
-import Foundation
+import AppKit
+
+extension BackgroundOptions {
+    func allowsForcedEjectOnQuit(automaticExit: Bool, event: NSAppleEventDescriptor?) -> Bool {
+        guard forceAutomaticEject else { return false }
+        if automaticExit { return true }
+        guard let event, event.eventID == kAEQuitApplication else { return false }
+        // The SDK specifies a parameter. macOS also delivers the reason as an event attribute.
+        let reason = event.paramDescriptor(forKeyword: kAEQuitReason) ?? event.attributeDescriptor(forKeyword: kAEQuitReason)
+        switch reason?.enumCodeValue {
+        case kAEReallyLogOut, kAEShutDown, kAERestart: return true
+        default: return false
+        }
+    }
+}
 
 @MainActor
 final class BackgroundController {
