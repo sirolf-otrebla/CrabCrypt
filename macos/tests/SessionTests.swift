@@ -131,7 +131,7 @@ private final class Suite {
         let helper = try packagedWorker()
         preferences.openFinderAfterMount = false
         let fixtures = URL(fileURLWithPath: "tests/fixtures", isDirectory: true)
-        try await liveHiddenProtection(helper)
+        try await liveHiddenProtection()
         for protectHidden in [false, true] {
             let name = protectHidden ? "outer-hidden.hc" : "test.sha512.hc"
             let source = directory.appendingPathComponent(name)
@@ -1123,7 +1123,7 @@ private final class Suite {
         for fs in ["exfat", "hfs+", "apfs"] {
             try await liveConfiguredImport(binary, filesystem: fs, keyfile: keyfile, verifyWithVeraCrypt: verifyWithVeraCrypt)
         }
-        try await liveHiddenProtection(binary)
+        try await liveHiddenProtection()
         try await liveProtectedEjectWarning()
     }
 
@@ -1277,12 +1277,15 @@ private final class Suite {
         try check(later == -1 && errno == EIO, "Outer writes were still allowed after protection triggered")
     }
 
-    private func liveHiddenProtection(_ helper: URL) async throws {
+    func liveHiddenProtection() async throws {
+        let helper = try packagedWorker()
         let source = directory.appendingPathComponent("protected.hc")
         let fixture = URL(fileURLWithPath: "tests/fixtures/outer-hidden.hc")
         try FileManager.default.copyItem(at: fixture, to: source)
-        for valid in [false, true] {
-            let hidden = HiddenProtection(password: valid ? "crabcrypt-hidden-test-password" : "wrong",
+        let marker = Data("Protected outer volume".utf8)
+        enum Step { case wrongPassword, save, reopen }
+        for step in [Step.wrongPassword, .save, .reopen] {
+            let hidden = HiddenProtection(password: step == .wrongPassword ? "wrong" : "crabcrypt-hidden-test-password",
                                           pim: "2", prf: "sha256")
             session.mount(helper: helper, path: source.path, password: "crabcrypt-outer-test-password",
                           pim: "1", backup: false, prf: "sha512", keyfiles: [],
@@ -1291,19 +1294,25 @@ private final class Suite {
                 self.session.phase == .mounted || self.session.phase == .idle
             }
             guard let mount = session.volume else {
-                try check(!valid && session.message?.contains("hidden volume") == true,
+                try check(step == .wrongPassword && session.message?.contains("hidden volume") == true,
                           session.detail ?? "The worker could not mount the protected outer volume")
+                try check(FileManager.default.contentsEqual(atPath: source.path, andPath: fixture.path),
+                          "Invalid hidden credentials changed the container")
                 continue
             }
             let result = Result {
-                try check(valid && mount.hiddenProtected && !mount.readOnly, "Outer volume opened without the requested protection")
+                try check(step != .wrongPassword && mount.hiddenProtected && !mount.readOnly, "Outer volume opened without the requested protection")
                 let file = URL(fileURLWithPath: mount.mountPoint).appendingPathComponent("OUTER.TXT")
-                try Data("Protected outer volume".utf8).write(to: file)
+                if step == .save { try marker.write(to: file) }
+                let saved = try Data(contentsOf: file)
+                try check(saved == marker, "The protected outer file changed")
             }
             session.unmount()
             try await eventually("live protected eject", timeout: .seconds(60)) { self.session.phase == .idle }
             try result.get()
+            try check(session.ejectWarning == nil && session.message == nil, "Safe outer access reported an error or protection warning")
         }
+        print("Rejected incorrect hidden credentials and reopened the saved outer file.")
     }
 }
 
@@ -1326,6 +1335,7 @@ struct SessionTests {
             try await suite.defaultMountCredentials(defaults: defaults, live: liveDefaults || CommandLine.arguments.contains("--live"))
             if liveDefaults { return }
             if CommandLine.arguments.contains("--live-hidden-eject") {
+                try await suite.liveHiddenProtection()
                 try await suite.liveProtectedEjectWarning()
                 return
             }

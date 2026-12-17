@@ -65,6 +65,7 @@ enum HelpTopic: String, CaseIterable, Identifiable {
             ]
         case .releaseNotes:
             [
+                ("CrabCrypt 0.3.0 for macOS", "When mounting an outer volume for writing, enable hidden volume protection and enter the hidden volume credentials. If a write would overwrite hidden data, CrabCrypt warns you and blocks that write and all further writes until you eject the volume."),
                 ("CrabCrypt 0.2.0 for macOS", "Create encrypted containers or disks, read and write supported VeraCrypt volumes in Finder, and add files directly in CrabCrypt. Use the menu bar to mount favorites and manage volumes when the main window is closed."),
                 ("Moving from VeraCrypt", "Import supported profile settings, keyfiles and favorites. Back up or restore headers and use the same credentials to open a compatible volume in either app.")
             ]
