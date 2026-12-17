@@ -224,25 +224,29 @@ impl Reservation {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn container_claimed(source: &Path) -> io::Result<bool> {
+    pub(super) fn check_container_available(source: &Path) -> io::Result<()> {
+        Self::check_container_in(&registry()?, source)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_container_in(dir: &Path, source: &Path) -> io::Result<()> {
         let Ok(metadata) = fs::metadata(source) else {
-            return Ok(false);
+            return Ok(());
         };
         if !metadata.is_file() {
-            return Ok(false);
+            return Ok(());
         }
-        let dir = registry()?;
-        private_directory(&dir)?;
+        private_directory(dir)?;
         let lock =
             match Self::open_container_lock(&dir.join(Self::container_lock_name(&metadata)), false)
             {
                 Ok(lock) => lock,
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(error),
             };
         match lock.try_lock() {
-            Ok(()) => Ok(false),
-            Err(TryLockError::WouldBlock) => Ok(true),
+            Ok(()) => Ok(()),
+            Err(TryLockError::WouldBlock) => Err(Self::duplicate_container()),
             Err(TryLockError::Error(error)) => Err(error),
         }
     }
@@ -808,9 +812,7 @@ impl Connection {
 
     #[cfg(target_os = "macos")]
     pub(super) fn check_shared_container(source: &Path) -> io::Result<()> {
-        if Reservation::container_claimed(source)? {
-            return Err(Reservation::duplicate_container());
-        }
+        Reservation::check_container_available(source)?;
         // Older workers publish a pathname but do not claim the open container's inode.
         if Self::container_open_in_worker(source)?
             || Self::current(None)?
@@ -1297,8 +1299,15 @@ mod tests {
             let mut second_volume = crabcrypt::Volume::open(&alias, b"test", &options).unwrap();
             let mut first = Reservation::acquire_in(&path, Some(1)).unwrap();
             let mut second = second;
-            first.claim_container(&mut first_volume, true).unwrap();
+            Reservation::check_container_in(&path, &alias).unwrap();
+            first.claim_container(&mut first_volume, false).unwrap();
             drop(first);
+            assert_eq!(
+                Reservation::check_container_in(&path, &alias)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::ResourceBusy
+            );
             assert_eq!(
                 second
                     .claim_container(&mut second_volume, true)
@@ -1307,7 +1316,14 @@ mod tests {
                 ErrorKind::ResourceBusy
             );
             drop(first_volume);
+            Reservation::check_container_in(&path, &alias).unwrap();
             second.claim_container(&mut second_volume, true).unwrap();
+            assert_eq!(
+                Reservation::check_container_in(&path, &source)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::ResourceBusy
+            );
         }
     }
 
