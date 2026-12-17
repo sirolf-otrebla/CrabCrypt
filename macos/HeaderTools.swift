@@ -591,6 +591,8 @@ struct HeaderToolsView: View {
             Text("Backup file").tag(true)
         }.pickerStyle(.radioGroup)
         if form.externalRestore { fileRow("Backup file", save: false) }
+        Text("To restore only the hidden header, enter the hidden volume’s distinct credentials from the time of backup. If using a file, choose one that includes the hidden header.")
+            .font(.callout)
         HeaderCredentialFields(title: "Backup credentials", credentials: $form.current, showCredentials: $showCurrentCredentials)
     }
 

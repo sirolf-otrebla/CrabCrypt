@@ -91,6 +91,9 @@ enum Action {
         hidden_keyfiles: Vec<PathBuf>,
     },
     /// Restore the header matching the supplied backup credentials.
+    ///
+    /// To restore just the hidden header, use its distinct backup credentials.
+    /// An external backup must have been created with the hidden header included.
     Restore {
         volume: PathBuf,
         #[command(flatten)]
