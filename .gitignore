@@ -1,0 +1,6 @@
+/target
+/.idea/
+/.run/
+/.checkpoints/
+__pycache__/
+.DS_Store

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>CrabCryptUI</string>
+    <key>CFBundleIdentifier</key><string>local.crabcrypt.CrabCrypt</string>
+    <key>CFBundleName</key><string>CrabCrypt</string>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>local.crabcrypt.mount</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>CFBundleURLSchemes</key><array><string>crabcrypt-mount</string></array>
+        </dict>
+        <dict>
+            <key>CFBundleURLName</key><string>local.crabcrypt.command</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>CFBundleURLSchemes</key><array><string>crabcrypt</string></array>
+        </dict>
+    </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.idrix.veracrypt.hc</string>
+            <key>UTTypeDescription</key><string>VeraCrypt container</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>hc</string><string>tc</string></array>
+                <key>public.mime-type</key><string>application/veracrypt</string>
+            </dict>
+        </dict>
+    </array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>VeraCrypt container</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key><array><string>org.idrix.veracrypt.hc</string></array>
+        </dict>
+    </array>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.2.0</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>LSMinimumSystemVersion</key><string>26.6.2</string>
+    <key>NSAppleEventsUsageDescription</key><string>CrabCrypt uses Finder to open your mounted disk in a new window with its toolbar and sidebar visible.</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>CrabCrypt reads the volumes and keyfiles you choose and saves changes to encrypted disks you open for writing or create.</string>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>

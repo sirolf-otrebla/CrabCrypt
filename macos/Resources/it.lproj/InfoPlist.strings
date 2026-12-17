@@ -1,0 +1,2 @@
+"NSRemovableVolumesUsageDescription" = "CrabCrypt legge i volumi e i file chiave che selezioni e salva le modifiche sui dischi cifrati che apri in scrittura o crei.";
+"NSAppleEventsUsageDescription" = "CrabCrypt usa il Finder per aprire il disco montato in una nuova finestra con la barra degli strumenti e la barra laterale visibili.";

@@ -1,0 +1,71 @@
+[package]
+name = "crabcrypt"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+aes = { version = "0.9.4", features = ["zeroize"] }
+# This release exposes the constant-time software AES backend as a Cargo feature.
+# SoftwareAes256's key-erasure contract depends on its fixed-size round-key array.
+aes-software = { package = "aes", version = "=0.7.5", features = ["force-soft"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+base64 = "0.23"
+blake2 = "0.10"
+camellia = { version = "0.2.1", features = ["zeroize"] }
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+cryptoki = "0.12.1"
+cryptoki-sys = "0.5"
+getrandom = "0.3"
+hmac = "0.12"
+kuznyechik = { version = "0.9.0", features = ["zeroize"] }
+libc = "0.2"
+libloading = "0.8"
+pbkdf2 = { version = "0.12", default-features = false }
+percent-encoding = "2"
+plist = "1"
+quick-xml = "0.42"
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serpent = { version = "0.6.0", features = ["zeroize"] }
+sha2 = "0.10"
+signal-hook = "0.3"
+streebog = { version = "0.11", default-features = false, features = ["zeroize"] }
+tempfile = "3"
+tiny_http = "0.12"
+twofish = { version = "0.8.0", features = ["zeroize"] }
+whirlpool = "0.10"
+xts-mode = "0.6"
+zeroize = { version = "1", features = ["serde"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = "0.19"
+linux-raw-sys = { version = "0.12", features = ["ioctl", "loop_device"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { version = "0.3.1", default-features = false }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDictionary", "CFString", "CFStringEncodingExt", "CFUUID"] }
+objc2-disk-arbitration = { version = "0.3.2", default-features = false, features = ["std", "DADisk", "DADissenter", "DASession", "dispatch2", "libc"] }
+objc2-io-kit = { version = "0.3.2", default-features = false, features = ["libc"] }
+nfs3_server = { version = "=0.11.1", features = ["__test_reexports"] }
+rustix = { version = "1", features = ["fs", "net"] }
+security-framework = { version = "3.7", default-features = false }
+tokio = { version = "1", features = ["rt", "net", "sync", "macros"] }
+unicode-normalization = "0.1.26"
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+fatfs = { version = "0.3.6", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[patch.crates-io]
+# Recover lost NFS statistics, write and commit replies.
+nfs3_server = { path = "vendor/nfs3_server" }
