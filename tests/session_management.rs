@@ -142,6 +142,22 @@ fn list_and_dismount_independent_workers_without_ejecting_a_recycled_slot() {
     }
     let (mut first, first_ready) = Mount::start(&a, &[]);
     let (mut second, second_ready) = Mount::start(&b, &[]);
+    let alias = dir.path().join("first-alias.hc");
+    fs::hard_link(&a, &alias).unwrap();
+    for mode in ["--mount-options=ro", "--force"] {
+        let duplicate = cli(&[
+            "-t",
+            "--non-interactive",
+            "--stdin",
+            mode,
+            alias.to_str().unwrap(),
+        ]);
+        assert_eq!(duplicate.status.code(), Some(1));
+        assert_eq!(
+            duplicate.stderr,
+            b"Error: The volume you are trying to mount is already mounted.\n"
+        );
+    }
     let status_a = list(&a).pop().unwrap();
     let status_b = list(&b).pop().unwrap();
     assert_eq!(status_a["slot"], first_ready["slot"]);

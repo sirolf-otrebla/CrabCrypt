@@ -42,7 +42,7 @@ struct FavoritesTests {
         try check((try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)?.intValue == 0o600,
                   "Favorites should be accessible only to their owner")
         let json = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [[String: Any]]
-        let permitted = Set(["id", "source", "readOnly", "slot", "mountPoint", "noFilesystem", "systemScope"])
+        let permitted = Set(["id", "source", "readOnly", "slot", "mountPoint", "noFilesystem", "systemScope", "mountOnArrival"])
         try check(json.allSatisfy { Set($0.keys).isSubset(of: permitted) }, "Unexpected stored mount options")
         guard case .file(let resolved) = try changed.resolve() else { throw Failure(message: "Lost file favorite") }
         let selected = try FileManager.default.attributesOfItem(atPath: resolved.path)
@@ -621,6 +621,33 @@ struct FavoritesTests {
         }
         let raw = FavoriteVolume(source: .disk(name: "Whole disk", identity: .connection(bootSession: "boot-a", registryID: 123)),
                                  readOnly: false, slot: nil)
+        try check(!raw.supportsArrival && !before.supportsArrival && entry.supportsArrival,
+                  "Only verified, persistent disk identities support mounting on arrival")
+        try check(!draft.mountOnArrival, "Automatic mounting must be opt-in")
+        draft.mountOnArrival = true
+        try store.edit(draft, inventory: { [reconnected] }, identify: lookup)
+        let saved = FavoritesStore(file: directory.appendingPathComponent("disk-edit/Favorites.json"))
+        try check(saved.favorites.first?.mountOnArrival == true, "Reopening favorites lost the arrival setting")
+        let arrivals = FavoriteArrivals()
+        var attempts: [UInt64] = []
+        let mount: (FavoriteVolume, UInt64) -> Void = { favorite, id in
+            precondition(favorite.id == draft.id && favorite.readOnly && favorite.slot == 23)
+            attempts.append(id)
+        }
+        let reconnect: (ExternalDiskChoice) -> FavoriteDiskID = { $0 == replaced ? lookup($0) : identity }
+        for devices in [[old], [old], [], [replaced], [replaced, reconnected], [reconnected]] {
+            arrivals.updateConnections(devices, favorites: saved.favorites, identify: reconnect, mount: mount)
+        }
+        try check(attempts == [125], "Launch, a recycled disk name or duplicate events triggered a mount")
+        arrivals.updateConnections([], favorites: saved.favorites, identify: reconnect, mount: mount)
+        try check(!arrivals.isConnected(125), "A queued mount survived detachment")
+        arrivals.updateConnections([old, reconnected], favorites: saved.favorites, identify: reconnect, mount: mount)
+        try check(attempts == [125], "Ambiguous media UUIDs triggered a mount")
+        arrivals.updateConnections([], favorites: saved.favorites, identify: reconnect, mount: mount)
+        arrivals.updateConnections([old], favorites: saved.favorites, identify: reconnect, mount: mount)
+        try check(attempts == [125, 123], "A second attachment did not trigger a new mount")
+        draft.source = raw.source
+        try check(!draft.mountOnArrival, "Changing the selected disk kept the previous opt-in")
         for identity in [FavoriteDiskID.connection(bootSession: "boot-b", registryID: 123),
                          .connection(bootSession: "boot-a", registryID: 124)] {
             do {

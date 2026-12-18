@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Darwin
 import DiskArbitration
 import Foundation
@@ -121,7 +122,15 @@ enum FavoriteSource: Codable, Equatable {
 struct FavoriteVolume: Codable, Identifiable, Equatable {
     var id = UUID()
     var source: FavoriteSource {
-        didSet { if source != oldValue { originalPath = nil; lastDevicePath = nil } }
+        didSet {
+            if !source.sameVolume(as: oldValue) { mountOnArrival = false }
+            if source != oldValue { originalPath = nil; lastDevicePath = nil }
+        }
+    }
+    var mountOnArrival = false
+    var supportsArrival: Bool {
+        if case .disk(_, .media) = source { return true }
+        return false
     }
     var readOnly: Bool
     var slot: Int?
@@ -164,6 +173,7 @@ struct FavoriteVolume: Codable, Identifiable, Equatable {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         id = try fields.decode(UUID.self, forKey: .id)
         source = try fields.decode(FavoriteSource.self, forKey: .source)
+        mountOnArrival = try fields.decodeIfPresent(Bool.self, forKey: .mountOnArrival) ?? false
         readOnly = try fields.decode(Bool.self, forKey: .readOnly)
         slot = try fields.decodeIfPresent(Int.self, forKey: .slot)
         mountPoint = try fields.decodeIfPresent(URL.self, forKey: .mountPoint)
@@ -236,6 +246,53 @@ struct FavoriteVolume: Codable, Identifiable, Equatable {
                  identify: (ExternalDiskChoice) throws -> FavoriteDiskID = FavoriteDiskID.identify) throws -> FavoriteSelection {
         try source.resolve(inventory: inventory, identify: identify)
     }
+}
+
+@MainActor
+final class FavoriteArrivals {
+    private let changes = DiskChanges()
+    private var subscription: AnyCancellable?
+    private var scan: Task<Void, Never>?
+    private var connected: Set<UInt64>?
+
+    func observeFavorites(in store: FavoritesStore, mount: @escaping (FavoriteVolume, UInt64) -> Void) {
+        subscription = store.$favorites.combineLatest(changes.$revision).sink { [weak self] entries, _ in
+            guard let self else { return }
+            scan?.cancel()
+            let enabled = entries.filter { $0.mountOnArrival && $0.supportsArrival }
+            guard !enabled.isEmpty else { connected = nil; return }
+            scan = Task {
+                guard !Task.isCancelled else { return }
+                let inventory = await Task.detached { try? ExternalDiskInventory.allDisks() }.value
+                guard !Task.isCancelled, let inventory else { return }
+                self.updateConnections(inventory, favorites: enabled, mount: mount)
+            }
+        }
+        changes.observeMediaChanges()
+    }
+
+    func stopObserving() {
+        changes.stop()
+        subscription = nil
+        scan?.cancel()
+    }
+
+    func updateConnections(_ disks: [ExternalDiskChoice], favorites: [FavoriteVolume],
+                           identify: (ExternalDiskChoice) throws -> FavoriteDiskID = FavoriteDiskID.identify,
+                           mount: (FavoriteVolume, UInt64) -> Void) {
+        let previous = connected
+        let current = Set(disks.map(\.id))
+        connected = current
+        // Disk Arbitration reports existing drives at registration. Only act on new attachments.
+        guard let previous, !current.isSubset(of: previous) else { return }
+        for favorite in favorites where favorite.mountOnArrival && favorite.supportsArrival {
+            guard case .disk(let disk) = try? favorite.resolve(inventory: { disks }, identify: identify),
+                  !previous.contains(disk.id) else { continue }
+            mount(favorite, disk.id)
+        }
+    }
+
+    func isConnected(_ id: UInt64) -> Bool { connected?.contains(id) == true }
 }
 
 enum FavoritesError: LocalizedError {
@@ -338,6 +395,7 @@ final class FavoritesStore: ObservableObject {
             for var entry in entries {
                 if let previous = list.first(where: { $0.source.sameVolume(as: entry.source) }) {
                     entry.id = previous.id
+                    entry.mountOnArrival = previous.mountOnArrival
                     list.removeAll { $0.source.sameVolume(as: entry.source) }
                 }
                 list.append(entry)
@@ -603,6 +661,14 @@ private struct FavoriteEditor: View {
                 }
             }
             Toggle("Always mount read-only", isOn: $original.readOnly)
+            if original.supportsArrival {
+                Toggle("Mount when this drive is connected", isOn: $original.mountOnArrival)
+                Text("Keep CrabCrypt running. If needed, it will ask you to unlock the volume.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if case .disk(_, .connection) = original.source {
+                Text("This drive has no persistent media ID. Select it again after reconnecting.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             FavoriteMountFields(slot: $original.slot, mountPoint: $original.mountPoint, noFilesystem: $original.noFilesystem,
                                 systemScope: $original.systemScope)
             if let error { Text(error).foregroundStyle(.red).font(.callout) }

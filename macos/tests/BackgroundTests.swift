@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -34,6 +35,8 @@ struct BackgroundTests {
         windows.closed(2)
         precondition(windows.inBackground)
 
+        try await checkLastEjectWithMenuOpen()
+
         let suite = "local.crabcrypt.background.tests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -43,6 +46,11 @@ struct BackgroundTests {
         preferences.options.idleMinutes = 1
         preferences.options.forceAutomaticEject = false
         precondition(BackgroundPreferences(defaults: defaults).options == preferences.options)
+        // The pre-sleep settings above encode without the new opt-in key.
+        let legacy = BackgroundPreferences(defaults: defaults).options
+        precondition(legacy.ejectWhenIdle && !legacy.ejectWhenSleeping && !legacy.forceAutomaticEject)
+        preferences.options.ejectWhenSleeping = true
+        precondition(BackgroundPreferences(defaults: defaults).options.ejectWhenSleeping)
         var updates = 0
         let observation = preferences.objectWillChange.sink { updates += 1 }
         preferences.options.enabled = false
@@ -113,17 +121,103 @@ struct BackgroundTests {
         await tick(background: true)
         precondition(exits == 2)
 
+        let defaultsForQuit = BackgroundOptions()
+        let manualForce = defaultsForQuit.allowsForcedEjectOnQuit(automaticExit: false, event: nil)
+        precondition(!manualForce)
+        precondition(defaultsForQuit.allowsForcedEjectOnQuit(automaticExit: true, event: nil))
+        precondition(!preferences.options.allowsForcedEjectOnQuit(automaticExit: true, event: nil))
+        try await quit(force: manualForce)
+        for attribute in [false, true] {
+            let quitEvent = NSAppleEventDescriptor(eventClass: kCoreEventClass, eventID: kAEQuitApplication,
+                                                   targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+                                                   transactionID: AETransactionID(kAnyTransactionID))
+            precondition(!defaultsForQuit.allowsForcedEjectOnQuit(automaticExit: false, event: quitEvent))
+            for reason in [kAEReallyLogOut, kAEShutDown, kAERestart] {
+                let descriptor = NSAppleEventDescriptor(enumCode: reason)
+                if attribute { quitEvent.setAttribute(descriptor, forKeyword: kAEQuitReason) }
+                else { quitEvent.setParam(descriptor, forKeyword: kAEQuitReason) }
+                precondition(defaultsForQuit.allowsForcedEjectOnQuit(automaticExit: false, event: quitEvent))
+                precondition(!preferences.options.allowsForcedEjectOnQuit(automaticExit: false, event: quitEvent))
+            }
+        }
         try await quit(force: true)
-        try await quit(force: false)
         try await reusedSlotOnQuit()
         try await lateWriteOnQuit()
         try await failedWriteDuringQuit()
         try await quitReportsIncompleteEject()
+        try await checkSystemSleep()
         try await cancelInventoryReadDuringQuit()
         try await waitForCommittedEjectDuringQuit()
         try activeProtectionWarnings()
         try await workerArguments()
         print("Background settings, window close, inactive volumes, guarded quit and busy workers passed.")
+    }
+
+    @MainActor private static func checkLastEjectWithMenuOpen() async throws {
+        var windows = BackgroundWindows<Int>()
+        var menuVisible = false
+        windows.menuIsVisible = { menuVisible }
+        windows.opened(1)
+        windows.closed(1)
+        var mounted = [try row(slot: 1, id: "last")]
+        var exits = 0
+        var openDuringSnapshot = false
+        let monitor = BackgroundController(snapshot: { _ in
+            if openDuringSnapshot { menuVisible = true }
+            return mounted
+        }, eject: { _, _ in preconditionFailure("Closing the window ejected the volume") })
+        let checkExit: @MainActor () async -> Void = {
+            await monitor.tick(options: { BackgroundOptions() }, inBackground: { windows.inBackground },
+                               busy: { false }, mayExit: { true }, exit: { exits += 1 },
+                               reportList: { _ in preconditionFailure() }, reportEject: { _ in preconditionFailure() })
+        }
+        await checkExit()
+        precondition(exits == 0)
+        mounted.removeAll()
+        openDuringSnapshot = true
+        await checkExit()
+        precondition(menuVisible && exits == 0 && !windows.inBackground)
+        openDuringSnapshot = false
+        await checkExit()
+        precondition(exits == 0)
+        menuVisible = false
+        await checkExit()
+        precondition(exits == 1)
+    }
+
+    @MainActor private static func checkSystemSleep() async throws {
+        var settings = BackgroundOptions()
+        settings.ejectWhenQuitting = false
+        let volume = try row(slot: 8, id: "sleep")
+        var events = [String]()
+        let controller = BackgroundController(snapshot: { verbose in
+            precondition(!verbose)
+            return [volume]
+        }, eject: { _, force in
+            events.append(force ? "forced" : "normal")
+        }, beforeAutomaticEject: { events.append("clear") })
+        try await controller.ejectForSleep(options: settings, mayContinue: { true })
+        precondition(events.isEmpty)
+        settings.ejectWhenSleeping = true
+        let monitor = SystemSleepMonitor { [settings] in
+            do { try await controller.ejectForSleep(options: settings, mayContinue: { true }) }
+            catch { preconditionFailure(error.localizedDescription) }
+        }
+        monitor.handlePowerMessage(SystemSleepMonitor.canSystemSleep) { events.append("allow") }
+        precondition(events == ["allow"])
+        monitor.handlePowerMessage(SystemSleepMonitor.systemWillSleep) { events.append("ack") }
+        await monitor.finishPendingSleep()
+        precondition(events == ["allow", "clear", "normal", "ack"])
+
+        var writing = false
+        let busy = BackgroundController(snapshot: { _ in [volume] }, eject: { _, force in
+            precondition(!writing && !force)
+            throw Busy()
+        }, waitForRetry: { writing = true })
+        do {
+            try await busy.ejectForSleep(options: settings, mayContinue: { !writing })
+            preconditionFailure("An import starting during a sleep retry must block automatic eject.")
+        } catch { precondition(writing && error.localizedDescription.contains("before sleep")) }
     }
 
     @MainActor private static func cancelInventoryReadDuringQuit() async throws {
@@ -222,11 +316,12 @@ struct BackgroundTests {
         var time = 0.0
         var attempts = [(id: String, force: Bool)]()
         var wipes = 0
+        var fileOpen = true
         var rows = [try row(slot: 2, id: "ready"), try row(slot: 3, id: "busy")]
         let monitor = BackgroundController(snapshot: { _ in rows }, eject: { volume, forced in
-            precondition(wipes == 1, "The quit eject started before clearing credentials.")
+            precondition(wipes == (fileOpen ? 1 : 2), "The quit eject started before clearing credentials.")
             attempts.append((volume.id, forced))
-            if volume.id == "busy" && !forced { throw Busy() }
+            if volume.id == "busy" && fileOpen && !forced { throw Busy() }
             rows.removeAll { $0.id == volume.id }
         }, now: { time }, waitForRetry: { time += 0.5 }, beforeAutomaticEject: { wipes += 1 })
         do {
@@ -237,6 +332,12 @@ struct BackgroundTests {
         }
         precondition(attempts.filter { $0.id == "ready" }.count == 1 && time == 4 && wipes == 1)
         precondition(attempts.dropLast().allSatisfy { !$0.force } && attempts.last?.force == force)
+        if !force {
+            fileOpen = false
+            attempts.removeAll()
+            let allowed = try await monitor.ejectForQuit(force: force)
+            precondition(allowed && rows.isEmpty && attempts.map(\.id) == ["busy"] && !attempts[0].force)
+        }
     }
 
     @MainActor private static func reusedSlotOnQuit() async throws {

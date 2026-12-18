@@ -487,8 +487,12 @@ struct AppSessionsTests {
         let fixture = dir.appendingPathComponent("slot-list.json")
         let script = #"""
         #!/bin/sh
-        test "$*" = "list --verbose --app-events" || exit 2
-        cat "$(dirname "$0")/slot-list.json"
+        case "$*" in
+          "list --verbose --app-events") cat "$(dirname "$0")/slot-list.json" ;;
+          "dismount --app-events --slot 4 --session-id other"|"dismount --app-events --slot 3 --session-id replacement")
+            echo '{"protected_sources":[],"errors":[]}' ;;
+          *) exit 2 ;;
+        esac
         """#
         try Data(script.utf8).write(to: helper)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
@@ -497,7 +501,8 @@ struct AppSessionsTests {
         await manager.refresh()
         precondition(!manager.hasSnapshot && manager.selectedVolumeID == nil)
         let inventory = #"""
-        {"slots":[3]}
+        {"slots":[3,4]}
+        {"slot":4,"record":{"slot":4,"session_id":"other","source":"/other.hc","device":"/dev/test4","mount_point":"/Volumes/Other","read_only":true}}
         {"slot":3,"record":{"slot":3,"session_id":"original","source":"/fixture.hc","device":"/dev/test","mount_point":"","read_only":true}}
         """#
         try Data(inventory.utf8).write(to: fixture)
@@ -527,6 +532,13 @@ struct AppSessionsTests {
         precondition(restarted.selectedVolumeID == nil && restarted.preferences.lastSelectedSlot == 64)
         restarted.selectMountedVolume("replacement")
         precondition(MountPreferences(defaults: defaults).lastSelectedSlot == 3)
+        precondition(!restarted.freeSlots.contains(4))
+        try await restarted.ejectVolume(slot: 4, sessionID: "other")
+        precondition(restarted.volumes.map(\.id) == ["replacement"] && restarted.freeSlots.contains(4))
+        precondition(restarted.selectedVolumeID == "replacement" && restarted.preferences.lastSelectedSlot == 3)
+        try await restarted.ejectVolume(slot: 3, sessionID: "replacement")
+        precondition(restarted.volumes.isEmpty && restarted.selectedVolumeID == nil && restarted.freeSlots.contains(3))
+        precondition(restarted.preferences.lastSelectedSlot == 3)
         restarted.selectMountedVolume(nil)
         precondition(MountPreferences(defaults: defaults).lastSelectedSlot == nil)
     }
@@ -763,7 +775,7 @@ struct AppSessionsTests {
         let sessions = AppSessions<URL>()
         var mounted = [VolumeWorkspace<URL>]()
         do {
-            for name in ["First.hc", "Second.hc"] {
+            for name in ["LiveFirst.hc", "LiveSecond.hc"] {
                 await manager.refresh()
                 guard let slot = manager.freeSlots.first else { throw Failure(message: "No available mount slot") }
                 let source = dir.appendingPathComponent(name)
@@ -834,6 +846,12 @@ struct AppSessionsTests {
             await manager.maintain(.check, volume: rows[1])
             guard manager.maintenanceReport?.contains("Finished file system verification") == true else {
                 throw Failure(message: "Filesystem check: \(manager.maintenanceReport ?? "no result")")
+            }
+            await replacement.mount.eject(using: manager.ejectVolume)
+            try await wait("replacement volume to eject") { replacement.mount.phase == .idle }
+            guard manager.freeSlots.contains(rows[0].slot),
+                  manager.volumes.contains(where: { $0.reference == rows[1].reference }) else {
+                throw Failure(message: "Workspace eject did not release just the replacement slot")
             }
             let file = URL(fileURLWithPath: rows[1].mountPoint).appendingPathComponent("DUMMY.TXT")
             guard try Data(contentsOf: file) == Data("Dummy".utf8) else {
