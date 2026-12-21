@@ -43,7 +43,7 @@ final class FavoriteMountBatch: ObservableObject {
         self.preferences = preferences
     }
 
-    func start(_ favorites: [FavoriteVolume],
+    func start(_ favorites: [FavoriteVolume], loginStore: FavoritesStore? = nil,
                tokenSessions: MountTokenSessions? = nil,
                closeTokenSessions: Bool? = nil,
                snapshot: @escaping () async throws -> [ListedVolume],
@@ -62,12 +62,23 @@ final class FavoriteMountBatch: ObservableObject {
                 task = nil
                 if !errors.isEmpty { report(errors) }
             }
-            for favorite in favorites {
+            for request in favorites {
                 let mounted: [ListedVolume]
+                let favorite: FavoriteVolume
                 do {
                     try Task.checkCancellation()
                     mounted = try await snapshot()
                     try Task.checkCancellation()
+                    // A previous unlock prompt may have stayed open while the user edited favorites.
+                    if let loginStore {
+                        try loginStore.reload()
+                        guard let current = loginStore.loginFavorites.first(where: {
+                            $0.id == request.id && $0.source.sameVolume(as: request.source)
+                        }) else { continue }
+                        favorite = current
+                    } else {
+                        favorite = request
+                    }
                 } catch is CancellationError {
                     return
                 } catch {

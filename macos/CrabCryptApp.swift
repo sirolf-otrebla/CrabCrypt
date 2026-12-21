@@ -539,19 +539,27 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func mountLoginFavorites() {
+        guard !favorites.loginFavorites.isEmpty else { return }
+        favoriteArrivals.queueLogin()
+        presentFavoriteArrivals()
+    }
+
     private var canPresentFavoriteArrivals: Bool { !quitPending && !MountSession.pausedForSleep }
 
     private func presentFavoriteArrivals() {
         guard favoriteArrivals.hasPendingArrivals, canPresentFavoriteArrivals,
               let openWindow, let dismissWindow else { return }
         Task {
-            await favoriteArrivals.presentArrivals(after: favoriteMountBatch, canPresent: { self.canPresentFavoriteArrivals }) {
+            await favoriteArrivals.presentArrivals(after: favoriteMountBatch, canPresent: { self.canPresentFavoriteArrivals }, mountLogin: {
+                self.mountFavorites(nil, atLogin: true, using: openWindow, dismiss: dismissWindow)
+            }) {
                 self.mountFavorites($0, attachment: $1, using: openWindow, dismiss: dismissWindow)
             }
         }
     }
 
-    func mountFavorites(_ selected: FavoriteVolume?, preset: MountPreset = MountPreset(), attachment: UInt64? = nil,
+    func mountFavorites(_ selected: FavoriteVolume?, preset: MountPreset = MountPreset(), attachment: UInt64? = nil, atLogin: Bool = false,
                         using open: OpenWindowAction, dismiss: DismissWindowAction) {
         guard !quitPending && !MountSession.pausedForSleep && !favoriteMountBatch.running else { return }
         do {
@@ -567,12 +575,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 entries = [entry]
             } else {
                 try favorites.reload()
-                entries = favorites.favorites
+                entries = atLogin ? favorites.loginFavorites : favorites.favorites
             }
-            favoriteMountBatch.start(entries, tokenSessions: mountTokenSessions,
+            favoriteMountBatch.start(entries, loginStore: atLogin ? favorites : nil, tokenSessions: mountTokenSessions,
                                      closeTokenSessions: preset.profileOptions?.closeTokenSessions,
                                      snapshot: { try await self.volumeManager.snapshot(verbose: false) },
-                                     mount: { try await self.mountFavorite($0.applyingMountPreset(preset), preset: preset, attachment: attachment,
+                                     mount: { try await self.mountFavorite($0.applyingMountPreset(preset), preset: preset,
+                                                                          attachment: attachment, atLogin: atLogin,
                                                                           using: open, dismiss: dismiss) },
                                      report: { self.showFavoriteErrors($0, using: open) })
         } catch {
@@ -580,10 +589,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func mountFavorite(_ favorite: FavoriteVolume, preset: MountPreset, attachment: UInt64?,
+    private func mountFavorite(_ favorite: FavoriteVolume, preset: MountPreset, attachment: UInt64?, atLogin: Bool,
                                using open: OpenWindowAction, dismiss: DismissWindowAction) async throws -> Bool {
         if let slot = favorite.mountSlot, !MountPreferences.volumeSlots.contains(slot) { throw FavoritesError.invalidSlot }
         let source = VolumeSource(try favorite.resolve())
+        if atLogin, case .disk(let disk) = source {
+            favoriteArrivals.handleLoginAttachment(disk.id)
+        }
         if let attachment {
             guard case .disk(let disk) = source, disk.id == attachment else { return false }
         }
