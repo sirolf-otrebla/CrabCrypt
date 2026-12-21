@@ -1662,9 +1662,9 @@ private struct VolumeView: View {
 
     @ViewBuilder
     private func mountedContent(_ mounted: MountedVolume) -> some View {
-        let hasFolder = !session.publicDiskDetached && !mounted.mountPoint.isEmpty
+        let hasFolder = session.volumeAvailable && !mounted.mountPoint.isEmpty
         let canAdd = hasFolder && mounted.allowsFilesystemWrites && !session.hiddenProtectionTriggered && mounted.filesystemID != nil
-        if !session.publicDiskDetached {
+        if session.volumeAvailable {
             mountedDetails(mounted, hasFolder: hasFolder, canAdd: canAdd)
         }
         feedback
@@ -1698,7 +1698,7 @@ private struct VolumeView: View {
     }
 
     private var ejectButtonTitle: LocalizedStringKey {
-        if session.publicDiskDetached { return "Retry Eject" }
+        if !session.volumeAvailable { return "Retry Eject" }
         return outerForHidden == nil ? "Eject Volume" : "Eject and Continue…"
     }
 

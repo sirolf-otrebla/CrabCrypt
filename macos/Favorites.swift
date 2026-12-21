@@ -216,10 +216,10 @@ struct FavoriteVolume: Codable, Identifiable, Equatable {
         switch source {
         case .file(let url):
             let path = url.resolvingSymlinksInPath().path
-            return volumes.first { URL(fileURLWithPath: $0.source).resolvingSymlinksInPath().path == path }
+            return volumes.first { $0.sourceDisconnected != true && URL(fileURLWithPath: $0.source).resolvingSymlinksInPath().path == path }
         case .disk:
             guard volumes.contains(where: { $0.sourceDeviceID != nil }), case .disk(let disk) = try? resolve() else { return nil }
-            return volumes.first { $0.sourceDeviceID == disk.id }
+            return volumes.first { $0.sourceDisconnected != true && $0.sourceDeviceID == disk.id }
         case .unverifiedDisk: return nil
         }
     }
@@ -437,7 +437,7 @@ final class FavoritesStore: ObservableObject {
 
     func addMounted(_ volumes: [ListedVolume], inventory: () throws -> [ExternalDiskChoice] = ExternalDiskInventory.allDisks,
                     identify: (ExternalDiskChoice) throws -> FavoriteDiskID = FavoriteDiskID.identify) throws {
-        let attached = volumes.filter { $0.publicDetached != true }
+        let attached = volumes.filter { $0.volumeAvailable }
         guard !attached.isEmpty else { return }
         let entries = try attached.map { volume in
             let url = URL(fileURLWithPath: volume.source)
@@ -552,7 +552,7 @@ struct FavoritesCommands: Commands {
                     let manager = VolumeManager()
                     await manager.refresh()
                     if let error = manager.error { store.errorMessage = error }
-                    else if !manager.volumes.contains(where: { $0.publicDetached != true }) {
+                    else if !manager.volumes.contains(where: { $0.volumeAvailable }) {
                         store.errorMessage = "No volumes are mounted."
                     }
                     else { do { try store.addMounted(manager.volumes) } catch { store.errorMessage = error.localizedDescription } }

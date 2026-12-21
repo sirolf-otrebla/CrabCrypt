@@ -528,12 +528,13 @@ struct FavoritesTests {
         let updated = try edited.xml()
         try check(updated.path == existingFile.path && updated.mountPoint == directory.path, "Editing kept stale XML paths")
 
-        func listed(_ source: String, folder: String, id: UInt64? = nil, publicDetached: Bool = false) throws -> ListedVolume {
+        func listed(_ source: String, folder: String, id: UInt64? = nil, publicDetached: Bool = false, disconnected: Bool = false) throws -> ListedVolume {
             var json: [String: Any] = ["source": source, "slot": 6, "session_id": "session", "device": "/dev/disk123",
                                       "mount_point": folder, "read_only": false, "system_scope": true]
             if !folder.isEmpty { json["custom_mount_point"] = folder }
             if let id { json["source_device_id"] = id }
             if publicDetached { json["public_detached"] = true }
+            if disconnected { json["source_disconnected"] = true }
             return try JSONDecoder().decode(ListedVolume.self, from: JSONSerialization.data(withJSONObject: json))
         }
         try store.addMounted([listed(existingFile.path, folder: directory.path)])
@@ -553,6 +554,10 @@ struct FavoritesTests {
                   "A favorite batch must skip mounted volumes and report each missing favorite")
         let auto = FavoritesStore(file: directory.appendingPathComponent("auto/Favorites.json"))
         try auto.save(file: existingFile, readOnly: true, slot: nil)
+        let disconnected = try listed(existingFile.path, folder: "", disconnected: true)
+        try auto.addMounted([disconnected])
+        try check(auto.favorites.first?.noFilesystem == false && auto.favorites.first?.mounted(in: [disconnected]) == nil,
+                  "A disconnected drive replaced the saved favorite or prevented mounting it again.")
         let rawOnly = try await runBatch(auto.favorites, snapshot: { [try listed(existingFile.path, folder: "")] }) { _, _ in
             throw Failure(message: "Tried to mount a device-only volume twice")
         }

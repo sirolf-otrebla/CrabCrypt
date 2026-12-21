@@ -156,13 +156,15 @@ def mounted():
     if mode == "read-only-fallback":
         assert args[6:] == ["--read-write", "--allow-read-only-fallback"]
         access.update(read_only=True, read_only_fallback=True)
+    if mode == "busy-source-disconnected":
+        access.update(read_only=False, filesystem_id=42)
     if mode in ("read-only", "read-only-source-disconnected"):
         access["read_only"] = True
     event("mounted", device="/dev/test-disk", mount_point=str(source.parent / "mounted volume"), **access)
 
 
 def stop(*_):
-    if mode == "read-only-source-disconnected":
+    if mode in ("read-only-source-disconnected", "busy-source-disconnected"):
         event("public_disk_detached")
         event("error", kind="ejected_with_error", detail="The encrypted container is no longer accessible from its host filesystem.")
         raise SystemExit(1)
@@ -275,6 +277,12 @@ if mode != "cancel-unlock":
         sys.exit(1)
     if mode not in ("cancel-attach", "cancel-busy"):
         mounted()
+        if mode in ("read-only-source-disconnected", "busy-source-disconnected"):
+            event("source_disconnected")
+            if mode == "busy-source-disconnected":
+                event("error", kind="busy", detail="Disk image in use")
+            else:
+                stop()
         if mode == "protected-outer":
             event("hidden_protection_triggered")
         if mode == "retry":
