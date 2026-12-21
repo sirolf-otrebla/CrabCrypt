@@ -52,7 +52,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     let mountTokenSessions = MountTokenSessions()
     let volumeManager = VolumeManager()
     lazy var autoMountDevices = AutoMountDevices(tokenSessions: mountTokenSessions)
-    let startsInBackground = CommandLine.arguments.contains("--background-task")
+    private let backgroundTask = CommandLine.arguments.contains("--background-task")
+    private var launchedAtLogin = false
+    var startsInBackground: Bool {
+        let login = launchedAtLogin || LoginItem.isLoginLaunch(event: NSAppleEventManager.shared().currentAppleEvent)
+        return backgroundTask || (login && BackgroundPreferences.shared.options.enabled)
+    }
     var openWindow: OpenWindowAction?
     private var dismissWindow: DismissWindowAction?
     private var pendingDocuments = [VolumeDocumentRequest]()
@@ -105,13 +110,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         WindowPrivacy.shared.start()
-        if startsInBackground { backgroundWindows.hideFromMenu() }
+        // An empty login session should stay available until the first window closes.
+        if backgroundTask { backgroundWindows.hideFromMenu() }
+    }
+
+    func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        !startsInBackground
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if CRABCRYPT_LAUNCH_PROBE
         LaunchProbe.start()
         #endif
+        launchedAtLogin = LoginItem.isLoginLaunch(event: NSAppleEventManager.shared().currentAppleEvent)
         sessions.reportEjectWarning = { [weak self] warning in self?.volumeManager.reportProtectionWarning(warning) }
         sessions.reportBackgroundEjectError = { [weak self] error in self?.reportBackgroundEjectError(error) }
         volumeManager.onProtectionWarning = { [weak self] in self?.showProtectionWarnings() }

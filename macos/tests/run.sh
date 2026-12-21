@@ -28,10 +28,11 @@ build_favorites_test() {
 }
 build_test DiskPickerTests macos/DiskPicker.swift
 build_test WindowPrivacyTests macos/WindowPrivacy.swift
+build_test LoginItemTests macos/LoginItem.swift
 build_volume_test VolumeInactivityTests macos/VolumeManager.swift macos/VolumeInactivity.swift
 build_favorites_test FavoritesTests
 build_favorites_test VolumeHistoryTests
-build_favorites_test VeraCryptProfileTests macos/VeraCryptProfile.swift macos/BackgroundPreferences.swift macos/WindowPrivacy.swift
+build_favorites_test VeraCryptProfileTests macos/VeraCryptProfile.swift macos/BackgroundPreferences.swift macos/LoginItem.swift macos/WindowPrivacy.swift
 build_test FavoritesXMLTests macos/VeraCryptFavoritesXML.swift
 build_preferences_test KeyfileGeneratorTests macos/KeyfileGenerator.swift macos/CreationEntropyControl.swift macos/CreationEntropy.swift
 build_preferences_test CreationEntropyTests macos/CreationEntropy.swift
@@ -45,6 +46,7 @@ build_favorites_test AutoMountDevicesTests macos/AutoMountDevices.swift macos/Ap
 build_favorites_test SecurityTokenTests macos/HeaderTools.swift macos/HiddenVolume.swift macos/tests/TokenVolumeInterop.swift
 target/session-tests/DiskPickerTests
 target/session-tests/WindowPrivacyTests
+target/session-tests/LoginItemTests
 target/session-tests/VolumeInactivityTests
 target/session-tests/AutoMountDevicesTests "$@"
 target/session-tests/FileImportTests
@@ -60,7 +62,7 @@ target/session-tests/KeyfileGeneratorTests "$@"
 target/session-tests/CreationEntropyTests "$@"
 target/session-tests/DiagnosticsTests "$@"
 build_volume_test AppSessionsTests macos/VolumeManager.swift macos/AppSessions.swift
-build_volume_test BackgroundTests macos/BackgroundPreferences.swift macos/BackgroundController.swift macos/BackgroundWindows.swift macos/VolumeInactivity.swift macos/VolumeManager.swift
+build_volume_test BackgroundTests macos/BackgroundPreferences.swift macos/LoginItem.swift macos/BackgroundController.swift macos/BackgroundWindows.swift macos/VolumeInactivity.swift macos/VolumeManager.swift
 target/session-tests/BackgroundTests
 target/session-tests/AppSessionsTests "$@"
 exec target/session-tests/SessionTests "$@"

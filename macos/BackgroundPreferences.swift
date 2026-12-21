@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 
 struct BackgroundOptions: Codable, Equatable {
@@ -65,6 +66,7 @@ final class BackgroundPreferences: ObservableObject {
 
 struct BackgroundSettings: View {
     @ObservedObject var preferences: BackgroundPreferences
+    @State private var loginItem = LoginItem()
     @State private var pendingChange: Change?
 
     private enum Change {
@@ -83,6 +85,20 @@ struct BackgroundSettings: View {
 
     var body: some View {
         Form {
+            Section("Login") {
+                Toggle("Launch CrabCrypt at login", isOn: $loginItem.registered)
+                    .onAppear { loginItem.refreshStatus() }
+                    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                        loginItem.refreshStatus()
+                    }
+                if loginItem.status == .requiresApproval {
+                    Text("CrabCrypt won’t launch at login until you allow it in System Settings.")
+                    Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+                }
+                if let error = loginItem.errorMessage {
+                    Text(error).foregroundStyle(.red)
+                }
+            }
             Section("Menu bar") {
                 Toggle("Keep CrabCrypt in the menu bar", isOn: confirmationBinding(.background))
                 Group {
