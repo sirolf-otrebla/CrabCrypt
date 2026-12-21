@@ -28,6 +28,7 @@ build_favorites_test() {
 }
 build_test DiskPickerTests macos/DiskPicker.swift
 build_test WindowPrivacyTests macos/WindowPrivacy.swift
+build_test GlobalShortcutTests macos/GlobalShortcuts.swift
 build_volume_test VolumeInactivityTests macos/VolumeManager.swift macos/VolumeInactivity.swift
 build_favorites_test FavoritesTests
 build_favorites_test VolumeHistoryTests
@@ -45,6 +46,7 @@ build_favorites_test AutoMountDevicesTests macos/AutoMountDevices.swift macos/Ap
 build_favorites_test SecurityTokenTests macos/HeaderTools.swift macos/HiddenVolume.swift macos/tests/TokenVolumeInterop.swift
 target/session-tests/DiskPickerTests
 target/session-tests/WindowPrivacyTests
+target/session-tests/GlobalShortcutTests
 target/session-tests/VolumeInactivityTests
 target/session-tests/AutoMountDevicesTests "$@"
 target/session-tests/FileImportTests

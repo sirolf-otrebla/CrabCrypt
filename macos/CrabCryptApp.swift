@@ -41,6 +41,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    let shortcuts = GlobalShortcuts(defaults: .standard, registry: SystemShortcutRegistry())
     let sessions = AppSessions<VolumeLaunch>()
     let favorites = FavoritesStore()
     private let favoriteArrivals = FavoriteArrivals()
@@ -115,6 +116,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         sessions.reportEjectWarning = { [weak self] warning in self?.volumeManager.reportProtectionWarning(warning) }
         sessions.reportBackgroundEjectError = { [weak self] error in self?.reportBackgroundEjectError(error) }
         volumeManager.onProtectionWarning = { [weak self] in self?.showProtectionWarnings() }
+        shortcuts.startListening { [weak self] action in self?.performGlobalShortcut(action) }
         observeActiveProtection()
         favoriteArrivals.observeFavorites(in: favorites) { [weak self] entry, attachment in
             self?.favoriteArrivals.queueArrival(entry, attachment: attachment)
@@ -498,6 +500,30 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         window.canBecomeMain && window.styleMask.contains(.titled)
     }
 
+    private func performGlobalShortcut(_ action: ShortcutAction) {
+        switch action {
+        case .wipePasswords:
+            MountPreferences.shared.wipePasswords()
+        case .mountFavorites, .ejectAll:
+            guard !backgroundBusy, !MountSession.pausedForSleep, NSApp.modalWindow == nil,
+                  let openWindow, let dismissWindow else { return }
+            if action == .mountFavorites {
+                mountFavorites(nil, using: openWindow, dismiss: dismissWindow)
+            } else {
+                ejectAllVolumes(using: openWindow)
+            }
+        }
+    }
+
+    func ejectAllVolumes(using openWindow: OpenWindowAction) {
+        Task {
+            let outcome = await volumeManager.eject(nil)
+            if outcome == .noVolumes || (outcome == .finished && volumeManager.error != nil) {
+                openWindow(id: "mounted-volumes")
+            }
+        }
+    }
+
     func observeMenuView(_ view: NSView) {
         backgroundWindows.menuIsVisible = { [weak view] in view?.window?.isVisible == true }
     }
@@ -740,6 +766,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        shortcuts.stopListening()
         favoriteArrivals.stopObserving()
         sleepMonitor.stopMonitoring()
         volumeManager.cancelInventoryRefresh()
@@ -760,7 +787,7 @@ private enum KeyfileTool: String, CaseIterable {
 }
 
 private enum SettingsPane {
-    case mounting, credentials, background, privacy
+    case mounting, credentials, background, privacy, shortcuts
 }
 
 @main
@@ -894,6 +921,9 @@ struct CrabCryptApp: App {
                 WindowPrivacySettings()
                     .tabItem { Label("Privacy", systemImage: "hand.raised") }
                     .tag(SettingsPane.privacy)
+                ShortcutSettings(shortcuts: delegate.shortcuts)
+                    .tabItem { Label("Shortcuts", systemImage: "keyboard") }
+                    .tag(SettingsPane.shortcuts)
             }.fixedSize()
         }
     }
@@ -1029,7 +1059,7 @@ private struct VolumeCommands: Commands {
                 .disabled(volumeMenuActions?.mount == nil)
             Button("Eject Volume") { volumeMenuActions?.eject?() }
                 .disabled(volumeMenuActions?.eject == nil)
-            Button("Eject All", action: ejectAllVolumes)
+            Button("Eject All") { delegate.ejectAllVolumes(using: openWindow) }
                 .disabled(volumeManager.working || volumeManager.refreshing || volumeManager.isEjecting())
             Button("Mounted Volumes…") { openWindow(id: "mounted-volumes") }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
@@ -1093,15 +1123,6 @@ private struct VolumeCommands: Commands {
     private func showSettings(_ pane: SettingsPane) {
         settingsPane = pane
         openSettings()
-    }
-
-    private func ejectAllVolumes() {
-        Task {
-            let outcome = await volumeManager.eject(nil)
-            if outcome == .noVolumes || (outcome == .finished && volumeManager.error != nil) {
-                openWindow(id: "mounted-volumes")
-            }
-        }
     }
 
     private func openHeaderTool(_ action: HeaderAction, changeMode: HeaderChangeMode = .credentials) {
