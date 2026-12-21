@@ -185,6 +185,8 @@ final class MountSession: ObservableObject {
     }
 
     static var pausedForSleep = false
+    static var pausedForLock = false
+    static var mountsPaused: Bool { pausedForSleep || pausedForLock }
     @Published private(set) var phase = Phase.idle
     @Published private(set) var volume: MountedVolume?
     @Published private(set) var publicDiskDetached = false
@@ -304,9 +306,11 @@ final class MountSession: ObservableObject {
                tokenPIN: @escaping VolumeKeyfiles.MountPIN = VolumeKeyfiles.promptMountPIN,
                exploreAfterMount: @escaping () -> Bool = { false }, onMounted: (() -> Void)? = nil) {
         guard phase == .idle else { return }
-        guard !Self.pausedForSleep else {
+        guard !Self.mountsPaused else {
             completeMountCommand(.cancelled)
-            showError("CrabCrypt is preparing for sleep. Try again after your Mac wakes.")
+            showError(Self.pausedForLock
+                      ? "CrabCrypt paused mounting while the screen was locked. Try again after unlocking."
+                      : "CrabCrypt is preparing for sleep. Try again after your Mac wakes.")
             return
         }
         tokenPINCancelled = false

@@ -50,7 +50,12 @@ struct BackgroundTests {
         let legacy = BackgroundPreferences(defaults: defaults).options
         precondition(legacy.ejectWhenIdle && !legacy.ejectWhenSleeping && !legacy.forceAutomaticEject)
         preferences.options.ejectWhenSleeping = true
-        precondition(BackgroundPreferences(defaults: defaults).options.ejectWhenSleeping)
+        let previous = BackgroundPreferences(defaults: defaults).options
+        precondition(previous.ejectWhenSleeping && !previous.ejectWhenLocked && previous.ejectWhenIdle)
+        preferences.options.ejectWhenLocked = true
+        precondition(BackgroundPreferences(defaults: defaults).options.ejectWhenLocked)
+        preferences.options.ejectWhenLocked = false
+        precondition(BackgroundPreferences(defaults: defaults).options == previous)
         var updates = 0
         let observation = preferences.objectWillChange.sink { updates += 1 }
         preferences.options.enabled = false
@@ -145,6 +150,8 @@ struct BackgroundTests {
         try await lateWriteOnQuit()
         try await failedWriteDuringQuit()
         try await quitReportsIncompleteEject()
+        try await checkScreenLock()
+        try await checkLockDuringSleep()
         try await checkSystemSleep()
         try await checkSleepArrivals()
         try await cancelInventoryReadDuringQuit()
@@ -208,7 +215,7 @@ struct BackgroundTests {
             default: break
             }
         })
-        try await controller.ejectForSleep(options: settings, mayContinue: { true })
+        try await controller.ejectForSessionEvent(.sleep, options: settings, mayContinue: { true })
         precondition(attempts == [first.id, second.id, third.id], "Sleep missed a late mount or repeated a successful eject")
 
         var time: TimeInterval = 0
@@ -221,10 +228,107 @@ struct BackgroundTests {
             if volume.id == first.id { throw Busy() }
         }, now: { time }, waitForRetry: { time += 4; rows.append(third) })
         do {
-            try await busy.ejectForSleep(options: settings, mayContinue: { true })
+            try await busy.ejectForSessionEvent(.sleep, options: settings, mayContinue: { true })
             preconditionFailure("A late mount hid a busy volume")
         } catch {
             precondition(error.localizedDescription == "Volume in use" && attempts == [first.id, first.id, third.id])
+        }
+    }
+
+    @MainActor private static func checkScreenLock() async throws {
+        var settings = BackgroundOptions()
+        var rows = [try row(slot: 2, id: "lock")]
+        var events = [String]()
+        var time: TimeInterval = 0
+        let controller = BackgroundController(snapshot: { _ in rows }, eject: { _, force in
+            events.append(force ? "forced" : "normal")
+            guard force else { throw Busy() }
+            rows.removeAll()
+        }, now: { time }, waitForRetry: { time += 4 }, beforeAutomaticEject: { events.append("clear") })
+        let monitor = SystemSessionMonitor(options: { settings }) { event, options in
+            precondition(event == .lock)
+            do { try await controller.ejectForSessionEvent(event, options: options, mayContinue: { true }) }
+            catch { events.append(error.localizedDescription) }
+        }
+        monitor.resumeAfterUnlock = { events.append("resume") }
+        let lock = SystemSessionMonitor.screenLocked
+        let unlock = SystemSessionMonitor.screenUnlocked
+        monitor.handleScreenChange(lock, sessionLocked: true)
+        monitor.handleScreenChange(unlock, sessionLocked: false)
+        await monitor.finishPendingEjects()
+        precondition(events.isEmpty && !rows.isEmpty)
+
+        settings.ejectWhenLocked = true
+        settings.forceAutomaticEject = false
+        monitor.handleScreenChange(lock, sessionLocked: false)
+        monitor.handleScreenChange(NSWorkspace.screensDidSleepNotification, sessionLocked: true)
+        monitor.handlePowerMessage(SystemSessionMonitor.systemWillSleep) {}
+        await monitor.finishPendingEjects()
+        precondition(events.isEmpty)
+        monitor.handleScreenChange(lock, sessionLocked: true)
+        monitor.handleScreenChange(lock, sessionLocked: true)
+        monitor.handleScreenChange(unlock, sessionLocked: true)
+        await monitor.finishPendingEjects()
+        precondition(events == ["clear", "normal", "normal", "Volume in use"] && !rows.isEmpty)
+        monitor.handleScreenChange(unlock, sessionLocked: false)
+        precondition(events.last == "resume")
+
+        events.removeAll()
+        settings.forceAutomaticEject = true
+        monitor.handleScreenChange(lock, sessionLocked: true)
+        monitor.handleScreenChange(unlock, sessionLocked: false)
+        monitor.handlePowerMessage(SystemSessionMonitor.systemWillSleep) { events.append("ack") }
+        let finished = AsyncStream<Void>.makeStream()
+        monitor.afterPendingEjects {
+            events.append("reply")
+            finished.continuation.yield(())
+        }
+        var completed = finished.stream.makeAsyncIterator()
+        _ = await completed.next()
+        precondition(events == ["clear", "normal", "forced", "resume", "ack", "reply"] && rows.isEmpty)
+    }
+
+    @MainActor private static func checkLockDuringSleep() async throws {
+        for lockFirst in [false, true] {
+            var settings = BackgroundOptions()
+            settings.ejectWhenSleeping = true
+            settings.ejectWhenLocked = true
+            var rows = [try row(slot: 3, id: "shared")]
+            var events = [String]()
+            let ejecting = AsyncStream<Void>.makeStream()
+            let overlapping = AsyncStream<Void>.makeStream()
+            let finished = AsyncStream<Void>.makeStream()
+            let controller = BackgroundController(snapshot: { _ in rows }, eject: { _, _ in
+                precondition(events.isEmpty)
+                events.append("eject")
+                ejecting.continuation.yield(())
+                var waiting = overlapping.stream.makeAsyncIterator()
+                _ = await waiting.next()
+                rows.removeAll()
+            })
+            let monitor = SystemSessionMonitor(options: { settings }) { event, settings in
+                if (event == .lock) != lockFirst { overlapping.continuation.yield(()) }
+                do { try await controller.ejectForSessionEvent(event, options: settings, mayContinue: { true }) }
+                catch { preconditionFailure(error.localizedDescription) }
+            }
+            let signal: (Bool) -> Void = { lock in
+                if lock {
+                    monitor.handleScreenChange(SystemSessionMonitor.screenLocked, sessionLocked: true)
+                } else {
+                    monitor.handlePowerMessage(SystemSessionMonitor.systemWillSleep) { events.append("ack") }
+                }
+            }
+            signal(lockFirst)
+            var started = ejecting.stream.makeAsyncIterator()
+            _ = await started.next()
+            signal(!lockFirst)
+            monitor.afterPendingEjects {
+                events.append("reply")
+                finished.continuation.yield(())
+            }
+            var completed = finished.stream.makeAsyncIterator()
+            _ = await completed.next()
+            precondition(rows.isEmpty && events == ["eject", "ack", "reply"])
         }
     }
 
@@ -239,22 +343,23 @@ struct BackgroundTests {
         }, eject: { _, force in
             events.append(force ? "forced" : "normal")
         }, beforeAutomaticEject: { events.append("clear") })
-        try await controller.ejectForSleep(options: settings, mayContinue: { true })
-        precondition(events.isEmpty)
-        settings.ejectWhenSleeping = true
-        let monitor = SystemSleepMonitor { [settings] in
-            do { try await controller.ejectForSleep(options: settings, mayContinue: { true }) }
+        let monitor = SystemSessionMonitor(options: { settings }) { event, settings in
+            do { try await controller.ejectForSessionEvent(event, options: settings, mayContinue: { true }) }
             catch { preconditionFailure(error.localizedDescription) }
         }
-        monitor.handlePowerMessage(SystemSleepMonitor.canSystemSleep) { events.append("allow") }
+        monitor.handlePowerMessage(SystemSessionMonitor.systemWillSleep) {}
+        await monitor.finishPendingEjects()
+        precondition(events.isEmpty)
+        settings.ejectWhenSleeping = true
+        monitor.handlePowerMessage(SystemSessionMonitor.canSystemSleep) { events.append("allow") }
         precondition(events == ["allow"])
-        monitor.handlePowerMessage(SystemSleepMonitor.systemWillSleep) { events.append("ack") }
-        await monitor.finishPendingSleep()
+        monitor.handlePowerMessage(SystemSessionMonitor.systemWillSleep) { events.append("ack") }
+        await monitor.finishPendingEjects()
         precondition(events == ["allow", "clear", "normal", "ack"])
 
         var resumed = 0
         monitor.resumeAfterSleep = { resumed += 1 }
-        for message in [SystemSleepMonitor.systemHasPoweredOn, SystemSleepMonitor.systemWillNotSleep] {
+        for message in [SystemSessionMonitor.systemHasPoweredOn, SystemSessionMonitor.systemWillNotSleep] {
             monitor.handlePowerMessage(message) { preconditionFailure("Wake needs no acknowledgement") }
         }
         precondition(resumed == 2)
@@ -265,7 +370,7 @@ struct BackgroundTests {
             throw Busy()
         }, waitForRetry: { writing = true })
         do {
-            try await busy.ejectForSleep(options: settings, mayContinue: { !writing })
+            try await busy.ejectForSessionEvent(.sleep, options: settings, mayContinue: { !writing })
             preconditionFailure("An import starting during a sleep retry must block automatic eject.")
         } catch { precondition(writing && error.localizedDescription.contains("before sleep")) }
     }
@@ -538,10 +643,10 @@ struct BackgroundTests {
                     _ = await started.next()
                 }
             })
-            let monitor = SystemSleepMonitor { [options] in
+            let monitor = SystemSessionMonitor(options: { options }) { event, options in
                 events.append("sleep")
                 sleepStarted.continuation.yield(())
-                do { try await controller.ejectForSleep(options: options, mayContinue: { true }) }
+                do { try await controller.ejectForSessionEvent(event, options: options, mayContinue: { true }) }
                 catch { preconditionFailure(error.localizedDescription) }
             }
             if options.ejectWhenQuitting {
@@ -553,12 +658,12 @@ struct BackgroundTests {
                 }
                 var busy = quitBusy.stream.makeAsyncIterator()
                 _ = await busy.next()
-                monitor.handlePowerMessage(SystemSleepMonitor.systemWillSleep) { events.append("ack") }
+                monitor.handlePowerMessage(SystemSessionMonitor.systemWillSleep) { events.append("ack") }
                 await quit.value
             } else {
-                monitor.handlePowerMessage(SystemSleepMonitor.systemWillSleep) { events.append("ack") }
+                monitor.handlePowerMessage(SystemSessionMonitor.systemWillSleep) { events.append("ack") }
             }
-            monitor.afterPendingSleep {
+            monitor.afterPendingEjects {
                 events.append("reply")
                 finished.continuation.yield(())
             }

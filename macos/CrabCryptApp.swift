@@ -89,18 +89,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     )
 
-    private lazy var sleepMonitor = SystemSleepMonitor { [weak self] in
+    private lazy var sessionMonitor = SystemSessionMonitor(options: { BackgroundPreferences.shared.options }) {
+        [weak self] event, options in
         guard let self else { return }
-        let options = BackgroundPreferences.shared.options
-        guard options.ejectWhenSleeping else { return }
-        MountSession.pausedForSleep = true
+        switch event {
+        case .sleep: MountSession.pausedForSleep = true
+        case .lock: MountSession.pausedForLock = true
+        }
         self.favoriteMountBatch.cancel()
         await self.autoMountDevices.cancelAndWait()
         await self.combinedDeviceStage?.scan.cancelAndWait()
         await self.favoriteMountBatch.cancelAndWait()
         await self.sessions.cancelPendingMounts()
         do {
-            try await self.background.ejectForSleep(options: options) {
+            try await self.background.ejectForSessionEvent(event, options: options) {
                 self.activeTool == nil && self.sessions.writingWorkspaceID == nil && !self.volumeManager.isEjecting()
             }
         } catch {
@@ -127,16 +129,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         sessions.reportBackgroundEjectError = { [weak self] error in self?.reportBackgroundEjectError(error) }
         volumeManager.onProtectionWarning = { [weak self] in self?.showProtectionWarnings() }
         observeActiveProtection()
+        if launchedAtLogin { mountLoginFavorites() }
         favoriteArrivals.observeFavorites(in: favorites) { [weak self] entry, attachment in
             self?.favoriteArrivals.queueArrival(entry, attachment: attachment)
             self?.presentFavoriteArrivals()
         }
         let preferences = BackgroundPreferences.shared
-        sleepMonitor.resumeAfterSleep = { [weak self] in
+        sessionMonitor.resumeAfterSleep = { [weak self] in
             MountSession.pausedForSleep = false
             self?.presentFavoriteArrivals()
         }
-        preferences.sleepMonitoringAvailable = sleepMonitor.startMonitoring()
+        sessionMonitor.resumeAfterUnlock = { [weak self] in
+            MountSession.pausedForLock = false
+            self?.presentFavoriteArrivals()
+        }
+        preferences.sleepMonitoringAvailable = sessionMonitor.startMonitoring()
         if !preferences.sleepMonitoringAvailable && preferences.options.ejectWhenSleeping {
             reportBackgroundEjectError("CrabCrypt couldn’t monitor system sleep for automatic eject.")
         }
@@ -556,7 +563,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         presentFavoriteArrivals()
     }
 
-    private var canPresentFavoriteArrivals: Bool { !quitPending && !MountSession.pausedForSleep }
+    private var canPresentFavoriteArrivals: Bool { !quitPending && !MountSession.mountsPaused }
 
     private func presentFavoriteArrivals() {
         guard favoriteArrivals.hasPendingArrivals, canPresentFavoriteArrivals,
@@ -572,7 +579,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func mountFavorites(_ selected: FavoriteVolume?, preset: MountPreset = MountPreset(), attachment: UInt64? = nil, atLogin: Bool = false,
                         using open: OpenWindowAction, dismiss: DismissWindowAction) {
-        guard !quitPending && !MountSession.pausedForSleep && !favoriteMountBatch.running else { return }
+        guard !quitPending && !MountSession.mountsPaused && !favoriteMountBatch.running else { return }
         do {
             let entries: [FavoriteVolume]
             if selected == nil, let profileFile = preset.profileFavoritesFile {
@@ -726,7 +733,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         let reply: (Bool) -> Void = { allowed in
-            self.sleepMonitor.afterPendingSleep { finishQuit(allowed) }
+            self.sessionMonitor.afterPendingEjects { finishQuit(allowed) }
         }
         quitPending = true
         Task {
@@ -736,7 +743,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 await combinedDeviceStage?.scan.cancelAndWait()
                 combinedDeviceStage?.scan.continueToFavorites()
                 await favoriteMountBatch.cancelAndWait()
-                await sleepMonitor.finishPendingSleep()
+                await sessionMonitor.finishPendingEjects()
                 await background.finishCurrentCheck()
                 if backgroundExit == .emptyRegistry {
                     let volumes = try await volumeManager.snapshot(verbose: false)
@@ -764,7 +771,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         favoriteArrivals.stopObserving()
-        sleepMonitor.stopMonitoring()
+        sessionMonitor.stopMonitoring()
         volumeManager.cancelInventoryRefresh()
         if let protectionNotificationToken { _ = notify_cancel(protectionNotificationToken) }
         sessions.cancelMountCommands()

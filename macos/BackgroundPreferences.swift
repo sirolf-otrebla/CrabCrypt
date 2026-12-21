@@ -14,6 +14,11 @@ struct BackgroundOptions: Codable, Equatable {
         get { sleepEject == true }
         set { sleepEject = newValue ? true : nil }
     }
+    private var lockEject: Bool?
+    var ejectWhenLocked: Bool {
+        get { lockEject == true }
+        set { lockEject = newValue ? true : nil }
+    }
     var ejectWhenIdle = false
     var idleMinutes = 60
     var forceAutomaticEject = true
@@ -112,6 +117,7 @@ struct BackgroundSettings: View {
                 Toggle("Eject volumes on quit, logout or shutdown", isOn: $preferences.options.ejectWhenQuitting)
                 Toggle("Eject volumes when this Mac sleeps", isOn: $preferences.options.ejectWhenSleeping)
                     .disabled(!preferences.sleepMonitoringAvailable)
+                Toggle("Eject volumes when the screen locks", isOn: $preferences.options.ejectWhenLocked)
                 Toggle("Eject volumes after inactivity", isOn: $preferences.options.ejectWhenIdle)
                     .disabled(!preferences.options.enabled)
                 if preferences.options.ejectWhenIdle {
