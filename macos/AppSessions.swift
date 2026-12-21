@@ -95,9 +95,8 @@ final class AppSessions<Selection>: ObservableObject {
             }
         }
         for mount in pending {
-            for await phase in mount.$phase.values {
-                if phase == .idle || phase == .mounted { break }
-            }
+            let settled = mount.$phase.first { $0 == .idle || $0 == .mounted }
+            for await _ in settled.values { break }
         }
     }
 
