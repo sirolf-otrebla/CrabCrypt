@@ -15,6 +15,7 @@ struct ListedVolume: Decodable, Identifiable, Sendable {
     let systemScope: Bool?
     let readOnly: Bool
     let publicDetached: Bool?
+    let sourceDisconnected: Bool?
     let ejecting: Bool?
     let cipher: String?
     let kdf: String?
@@ -39,6 +40,7 @@ struct ListedVolume: Decodable, Identifiable, Sendable {
         case customMountPoint = "custom_mount_point", sourceDeviceID = "source_device_id", systemScope = "system_scope"
         case filesystemID = "filesystem_id"
         case filesystemReadOnly = "filesystem_read_only"
+        case sourceDisconnected = "source_disconnected"
         case publicDetached = "public_detached", ejecting
         case volumeType = "volume_type", sectorSize = "sector_size", keySizeBits = "key_size_bits"
         case secondaryKeySizeBits = "secondary_key_size_bits", blockSizeBits = "block_size_bits"
@@ -46,6 +48,8 @@ struct ListedVolume: Decodable, Identifiable, Sendable {
         case backupHeaderAvailable = "backup_header_available", headerUsed = "header_used"
         case bytesRead = "bytes_read", bytesWritten = "bytes_written"
     }
+
+    var volumeAvailable: Bool { publicDetached != true && sourceDisconnected != true }
 
     var allowsVolumeWrites: Bool {
         !readOnly && hiddenProtection != "triggered"
@@ -57,6 +61,7 @@ struct ListedVolume: Decodable, Identifiable, Sendable {
     }
 
     var statusLabel: String {
+        if sourceDisconnected == true { return "Drive disconnected" }
         if ejecting == true {
             return publicDetached == true ? String(localized: "Closing encrypted volume…") : String(localized: "Ejecting…")
         }
@@ -66,7 +71,7 @@ struct ListedVolume: Decodable, Identifiable, Sendable {
     }
 
     var canOpenInFinder: Bool {
-        publicDetached != true && !mountPoint.isEmpty
+        volumeAvailable && !mountPoint.isEmpty
     }
 
     var reference: MountedVolumeReference { MountedVolumeReference(slot: slot, id: id) }
@@ -377,7 +382,7 @@ final class VolumeManager: ObservableObject {
             if let slots = event.slots { pending = Set(slots) }
             if let slot = event.slot, event.error == nil { pending?.remove(slot) }
             if let detail = event.error, error == nil { error = detail }
-            if let volume = event.record, volume.publicDetached != true,
+            if let volume = event.record, volume.volumeAvailable,
                request.mountReply != nil || volume.canOpenInFinder {
                 let matchesSource = if let disk = request.disk {
                     volume.sourceDeviceID == disk.id
@@ -644,7 +649,7 @@ enum FilesystemOperation: String {
     var title: String { self == .check ? "Check Filesystem" : "Repair Filesystem" }
 
     func available(for volume: ListedVolume) -> Bool {
-        volume.publicDetached != true && (self == .check || volume.allowsVolumeWrites)
+        volume.volumeAvailable && (self == .check || volume.allowsVolumeWrites)
     }
 }
 
@@ -735,7 +740,7 @@ struct VolumeManagerView: View {
                     Button("Add to Favorites") {
                         do { try addFavorite(volume) }
                         catch { manager.reportActionError(error.localizedDescription) }
-                    }.disabled(volume.publicDetached == true || manager.isEjecting(volume))
+                    }.disabled(!volume.volumeAvailable || manager.isEjecting(volume))
                     Divider()
                     filesystemActions(for: volume)
                     Button("Properties…") {

@@ -59,6 +59,10 @@ struct AppSessionsTests {
             let volume = try JSONDecoder().decode(ListedVolume.self, from: Data(record.utf8))
             precondition(volume.statusLabel == label)
         }
+        let disconnected = #"{"slot":1,"session_id":"fixture","source":"/volume.hc","device":"","mount_point":"/Volumes/Old","read_only":false,"source_disconnected":true}"#
+        let lost = try JSONDecoder().decode(ListedVolume.self, from: Data(disconnected.utf8))
+        precondition(lost.statusLabel == "Drive disconnected" && !lost.canOpenInFinder)
+        precondition(!FilesystemOperation.check.available(for: lost) && !FilesystemOperation.repair.available(for: lost))
         for protection in ["enabled", "triggered"] {
             let record = #"{"slot":1,"session_id":"fixture","source":"/outer.hc","device":"","mount_point":"","read_only":false,"hidden_protection":"\#(protection)"}"#
             let volume = try JSONDecoder().decode(ListedVolume.self, from: Data(record.utf8))

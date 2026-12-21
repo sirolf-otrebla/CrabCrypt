@@ -61,7 +61,7 @@ impl Worker {
         }
     }
 
-    fn verify_eject_after_source_disconnect(read_write: bool) -> io::Result<()> {
+    fn verify_eject_after_source_disconnect(read_write: bool, device_only: bool) -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let host_path = temp.path().join("host");
         let host_image = temp.path().join("host.dmg");
@@ -91,13 +91,13 @@ impl Worker {
             Command::new(env!("CARGO_BIN_EXE_crabcrypt"))
                 .arg("mount")
                 .arg(&container)
+                .args(device_only.then_some("--no-filesystem"))
                 .args([
                     if read_write {
                         "--read-write"
                     } else {
                         "--read-only"
                     },
-                    "--no-filesystem",
                     "--app-events",
                     "--app-eject-events",
                     "--password-stdin",
@@ -115,10 +115,23 @@ impl Worker {
         let mounted = next();
         assert_eq!(mounted["event"], "mounted", "{mounted}");
         let device = Path::new(mounted["device"].as_str().unwrap());
-        let raw_client = File::open(device.with_file_name(format!(
-            "r{}",
-            device.file_name().unwrap().to_string_lossy()
-        )))?;
+        let point = Path::new(mounted["mount_point"].as_str().unwrap());
+        let client = if device_only {
+            File::open(device.with_file_name(format!(
+                "r{}",
+                device.file_name().unwrap().to_string_lossy()
+            )))?
+        } else {
+            File::open(point.join("Dummy.txt"))?
+        };
+        let bridge = (!device_only && read_write).then(|| {
+            backing_for(point)
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_owned()
+        });
         assert!(host.matches_backing());
         assert!(
             Command::new("/usr/bin/hdiutil")
@@ -127,10 +140,23 @@ impl Worker {
                 .status()?
                 .success()
         );
-        let busy = next();
-        assert_eq!(busy["kind"], "busy", "{busy}");
-        drop(raw_client);
-        assert_eq!(next()["event"], "public_disk_detached");
+        assert_eq!(next()["event"], "source_disconnected");
+        let slot = mounted["slot"].to_string();
+        let list = || {
+            Command::new(env!("CARGO_BIN_EXE_crabcrypt"))
+                .args(["list", "--slot", &slot])
+                .output()
+        };
+        if device_only {
+            let busy = next();
+            assert_eq!(busy["kind"], "busy", "{busy}");
+            let status: Vec<Value> = serde_json::from_slice(&list()?.stdout)?;
+            assert_eq!(status[0]["session_id"], mounted["session_id"]);
+            assert_eq!(status[0]["source_disconnected"], true);
+            drop(client);
+        }
+        let detached = next();
+        assert_eq!(detached["event"], "public_disk_detached", "{detached}");
         let report = next();
         assert_eq!(report["kind"], "ejected_with_error", "{report}");
         let detail = report["detail"].as_str().unwrap();
@@ -148,10 +174,33 @@ impl Worker {
             !worker.wait()?.success(),
             "lost the source disconnection diagnostic"
         );
+        assert!(!list()?.status.success(), "lost source still listed");
+        if let Some(bridge) = bridge {
+            assert!(!bridge.exists(), "private mount survived disconnect");
+        }
+        if !device_only {
+            assert!(!point.exists(), "public mount survived disconnect");
+        }
         drop(host);
 
         let _host = support::AttachedImage::attach_image_at(&host_image, &host_path);
-        assert_eq!(fs::read(container)?, fs::read(fixture)?);
+        if device_only || !read_write {
+            assert_eq!(fs::read(container)?, fs::read(fixture)?);
+        } else {
+            let volume = Volume::open(
+                &container,
+                b"test",
+                &OpenOptions {
+                    prf: Some(Prf::Sha512),
+                    ..Default::default()
+                },
+            )?;
+            let reader = tempfile::tempdir()?;
+            let mut reopened = mount::mount(Arc::new(volume), reader.path())?;
+            let saved = fs::read(reopened.mount_point().join("Dummy.txt"));
+            reopened.detach()?;
+            assert_eq!(saved?, b"Dummy");
+        }
         Ok(())
     }
 }
@@ -205,7 +254,7 @@ fn backing_for(point: &Path) -> PathBuf {
 }
 
 #[test]
-#[ignore = "exercises normal, forced and disconnected-source eject with disposable macOS disk images"]
+#[ignore = "exercises normal and forced eject with disposable macOS disk images"]
 fn preserves_busy_writes_across_eject_paths() {
     enum Eject {
         DiskImages,
@@ -353,8 +402,14 @@ fn preserves_busy_writes_across_eject_paths() {
         reopened.detach().unwrap();
         assert_eq!(saved.unwrap(), b"before busy eject; after busy eject");
     }
+}
+
+#[test]
+#[ignore = "disconnects a disposable host image while clients hold a decrypted device or file"]
+fn ejects_disconnected_sources_with_open_clients() {
     for read_write in [false, true] {
-        Worker::verify_eject_after_source_disconnect(read_write).unwrap();
+        Worker::verify_eject_after_source_disconnect(read_write, true).unwrap();
+        Worker::verify_eject_after_source_disconnect(read_write, false).unwrap();
     }
 }
 

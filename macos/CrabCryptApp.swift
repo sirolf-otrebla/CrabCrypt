@@ -407,7 +407,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     func openDocumentWindow(_ request: VolumeDocumentRequest,
                             using openWindow: OpenWindowAction) -> VolumeWorkspace<VolumeLaunch> {
         let existing = sessions.existingWorkspace {
-            guard $0.creation.destinationStep == nil, $0.creation.target == nil else { return false }
+            guard $0.mount.volumeAvailable, $0.creation.destinationStep == nil, $0.creation.target == nil else { return false }
             if request.mountReply != nil && $0.selection.favorite != nil { return false }
             if let disk = request.disk, case .disk(let selected) = $0.selection.source {
                 return selected.id == disk.id
@@ -1584,7 +1584,8 @@ private struct VolumeView: View {
     }
 
     private var favoriteAddAction: FavoriteAddAction? {
-        guard let source, creation.target == nil, session.phase == .idle || session.phase == .mounted else {
+        guard let source, creation.target == nil,
+              session.phase == .idle || (session.phase == .mounted && session.volumeAvailable) else {
             return nil
         }
         return FavoriteAddAction {
@@ -1713,9 +1714,9 @@ private struct VolumeView: View {
 
     @ViewBuilder
     private func mountedContent(_ mounted: MountedVolume) -> some View {
-        let hasFolder = !session.publicDiskDetached && !mounted.mountPoint.isEmpty
+        let hasFolder = session.volumeAvailable && !mounted.mountPoint.isEmpty
         let canAdd = hasFolder && mounted.allowsFilesystemWrites && !session.hiddenProtectionTriggered && mounted.filesystemID != nil
-        if !session.publicDiskDetached {
+        if session.volumeAvailable {
             mountedDetails(mounted, hasFolder: hasFolder, canAdd: canAdd)
         }
         feedback
@@ -1749,7 +1750,7 @@ private struct VolumeView: View {
     }
 
     private var ejectButtonTitle: LocalizedStringKey {
-        if session.publicDiskDetached { return "Retry Eject" }
+        if !session.volumeAvailable { return "Retry Eject" }
         return outerForHidden == nil ? "Eject Volume" : "Eject and Continue…"
     }
 
