@@ -387,7 +387,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     func openDocumentWindow(_ request: VolumeDocumentRequest,
                             using openWindow: OpenWindowAction) -> VolumeWorkspace<VolumeLaunch> {
         let existing = sessions.existingWorkspace {
-            guard $0.creation.destinationStep == nil, $0.creation.target == nil else { return false }
+            guard $0.mount.volumeAvailable, $0.creation.destinationStep == nil, $0.creation.target == nil else { return false }
             if request.mountReply != nil && $0.selection.favorite != nil { return false }
             if let disk = request.disk, case .disk(let selected) = $0.selection.source {
                 return selected.id == disk.id
@@ -1533,7 +1533,8 @@ private struct VolumeView: View {
     }
 
     private var favoriteAddAction: FavoriteAddAction? {
-        guard let source, creation.target == nil, session.phase == .idle || session.phase == .mounted else {
+        guard let source, creation.target == nil,
+              session.phase == .idle || (session.phase == .mounted && session.volumeAvailable) else {
             return nil
         }
         return FavoriteAddAction {
