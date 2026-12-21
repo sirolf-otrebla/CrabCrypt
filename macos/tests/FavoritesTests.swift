@@ -61,6 +61,7 @@ struct FavoritesTests {
         try check(FavoritesStore(file: file).favorites == reopened.favorites, "Failed edit changed the store")
 
         try checkDiskIdentity(in: directory)
+        try await checkDeferredArrivals()
         try await checkMigration(directory, existingFile: third)
         try await cancelledBatch(directory)
         let corrupt = Data("broken".utf8)
@@ -578,6 +579,65 @@ struct FavoritesTests {
         try store.remove(gone.id)
         do { try store.edit(gone); throw Failure(message: "Editing a removed favorite reported success") }
         catch FavoritesError.removed { }
+    }
+
+    @MainActor private static func checkDeferredArrivals() async throws {
+        let disk = ExternalDiskChoice(id: 301, name: "Favorite", detail: "", deviceURL: URL(fileURLWithPath: "/dev/disk8s1"), isPartition: true)
+        let identity = FavoriteDiskID.media(UUID(), partition: true)
+        var favorite = FavoriteVolume(source: .disk(name: disk.name, identity: identity), readOnly: true, slot: nil)
+        favorite.mountOnArrival = true
+        let arrivals = FavoriteArrivals()
+        let batch = FavoriteMountBatch()
+        var attempts = [UInt64]()
+        let mount: (FavoriteVolume, UInt64) -> Void = { _, id in attempts.append(id) }
+        let connect: (Bool) -> Void = { attached in
+            arrivals.updateConnections(attached ? [disk] : [], favorites: [favorite],
+                                       identify: { _ in identity }, mount: arrivals.queueArrival)
+        }
+        connect(false)
+        connect(true)
+        await arrivals.presentArrivals(after: batch, canPresent: { false }, mount: mount)
+        try check(attempts.isEmpty && arrivals.hasPendingArrivals, "An arrival during Quit must wait for its outcome")
+
+        var quitting = false
+        batch.start([favorite], snapshot: { [] }, mount: { _ in quitting = true; return false }, report: { _ in })
+        await arrivals.presentArrivals(after: batch, canPresent: { !quitting }, mount: mount)
+        try check(quitting && attempts.isEmpty && arrivals.hasPendingArrivals, "Quit during a batch lost an arrival")
+        quitting = false
+        for _ in 0..<2 {
+            connect(true)
+            await arrivals.presentArrivals(after: batch, canPresent: { !quitting }, mount: mount)
+        }
+        try check(attempts == [disk.id] && !arrivals.hasPendingArrivals, "A canceled Quit should resume the arrival exactly once")
+
+        connect(false)
+        connect(true)
+        connect(false)
+        await arrivals.presentArrivals(after: batch, canPresent: { true }, mount: mount)
+        try check(attempts == [disk.id], "A disconnected drive resumed after a canceled Quit")
+        let second = ExternalDiskChoice(id: 302, name: "Other", detail: "", deviceURL: URL(fileURLWithPath: "/dev/disk9s1"), isPartition: true)
+        let otherID = FavoriteDiskID.media(UUID(), partition: true)
+        var other = FavoriteVolume(source: .disk(name: second.name, identity: otherID), readOnly: true, slot: nil)
+        other.mountOnArrival = true
+        let connectBoth: () -> Void = {
+            arrivals.updateConnections([disk, second], favorites: [favorite, other],
+                                       identify: { $0 == disk ? identity : otherID }, mount: arrivals.queueArrival)
+        }
+        attempts = []
+        connectBoth()
+        await arrivals.presentArrivals(after: batch, canPresent: { true }, mount: mount)
+        try check(attempts == [disk.id, second.id], "A second arrival displaced the first")
+        connect(false)
+        connectBoth()
+        other.mountOnArrival = false
+        connectBoth()
+        attempts = []
+        await arrivals.presentArrivals(after: batch, canPresent: { true }, mount: mount)
+        try check(attempts == [disk.id], "An opted-out favorite resumed after Quit")
+        connect(false)
+        connect(true)
+        arrivals.stopObserving()
+        try check(!arrivals.hasPendingArrivals, "A successful Quit retained pending arrivals")
     }
 
     @MainActor static func checkDiskIdentity(in directory: URL) throws {

@@ -184,6 +184,7 @@ final class MountSession: ObservableObject {
         case idle, unlocking, attaching, mounted, cancelling, unmounting
     }
 
+    static var pausedForSleep = false
     @Published private(set) var phase = Phase.idle
     @Published private(set) var volume: MountedVolume?
     @Published private(set) var publicDiskDetached = false
@@ -303,6 +304,11 @@ final class MountSession: ObservableObject {
                tokenPIN: @escaping VolumeKeyfiles.MountPIN = VolumeKeyfiles.promptMountPIN,
                exploreAfterMount: @escaping () -> Bool = { false }, onMounted: (() -> Void)? = nil) {
         guard phase == .idle else { return }
+        guard !Self.pausedForSleep else {
+            completeMountCommand(.cancelled)
+            showError("CrabCrypt is preparing for sleep. Try again after your Mac wakes.")
+            return
+        }
         tokenPINCancelled = false
         if VolumePasswordLimit.legacy && password.utf8.count > VolumePasswordLimit.bytes {
             showError("Use a password of \(VolumePasswordLimit.bytes) UTF-8 bytes or fewer.")

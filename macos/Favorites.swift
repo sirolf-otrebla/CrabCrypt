@@ -254,13 +254,39 @@ final class FavoriteArrivals {
     private var subscription: AnyCancellable?
     private var scan: Task<Void, Never>?
     private var connected: Set<UInt64>?
+    private var pending: [(favorite: FavoriteVolume, attachment: UInt64)] = []
+    private var presenting = false
+
+    var hasPendingArrivals: Bool { !pending.isEmpty }
+
+    func queueArrival(_ favorite: FavoriteVolume, attachment: UInt64) {
+        pending.append((favorite, attachment))
+    }
+
+    func presentArrivals(after batch: FavoriteMountBatch, canPresent: () -> Bool,
+                         mount: (FavoriteVolume, UInt64) -> Void) async {
+        guard !presenting else { return }
+        presenting = true
+        defer { presenting = false }
+        while !pending.isEmpty && canPresent() {
+            await batch.waitForBatch()
+            // Quit can begin while another favorite is waiting for its password.
+            guard !pending.isEmpty, canPresent() else { return }
+            let arrival = pending.removeFirst()
+            mount(arrival.favorite, arrival.attachment)
+        }
+    }
 
     func observeFavorites(in store: FavoritesStore, mount: @escaping (FavoriteVolume, UInt64) -> Void) {
         subscription = store.$favorites.combineLatest(changes.$revision).sink { [weak self] entries, _ in
             guard let self else { return }
             scan?.cancel()
             let enabled = entries.filter { $0.mountOnArrival && $0.supportsArrival }
-            guard !enabled.isEmpty else { connected = nil; return }
+            guard !enabled.isEmpty else {
+                connected = nil
+                pending.removeAll()
+                return
+            }
             scan = Task {
                 guard !Task.isCancelled else { return }
                 let inventory = await Task.detached { try? ExternalDiskInventory.allDisks() }.value
@@ -275,6 +301,7 @@ final class FavoriteArrivals {
         changes.stop()
         subscription = nil
         scan?.cancel()
+        pending.removeAll()
     }
 
     func updateConnections(_ disks: [ExternalDiskChoice], favorites: [FavoriteVolume],
@@ -283,6 +310,11 @@ final class FavoriteArrivals {
         let previous = connected
         let current = Set(disks.map(\.id))
         connected = current
+        pending.removeAll { arrival in
+            !current.contains(arrival.attachment) || !favorites.contains {
+                $0.id == arrival.favorite.id && $0.mountOnArrival && $0.source.sameVolume(as: arrival.favorite.source)
+            }
+        }
         // Disk Arbitration reports existing drives at registration. Only act on new attachments.
         guard let previous, !current.isSubset(of: previous) else { return }
         for favorite in favorites where favorite.mountOnArrival && favorite.supportsArrival {

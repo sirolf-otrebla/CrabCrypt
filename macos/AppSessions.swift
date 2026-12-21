@@ -81,6 +81,25 @@ final class AppSessions<Selection>: ObservableObject {
         }
     }
 
+    func cancelPendingMounts() async {
+        var pending = [MountSession]()
+        for workspace in windows.values {
+            let mount = workspace.mount
+            switch mount.phase {
+            case .unlocking, .attaching:
+                mount.unmount()
+                pending.append(mount)
+            case .cancelling:
+                pending.append(mount)
+            default: break
+            }
+        }
+        for mount in pending {
+            let settled = mount.$phase.first { $0 == .idle || $0 == .mounted }
+            for await _ in settled.values { break }
+        }
+    }
+
     func cancelMountCommands() {
         for workspace in windows.values { workspace.mount.cancelMountCommand() }
     }

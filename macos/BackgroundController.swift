@@ -26,8 +26,7 @@ final class BackgroundController {
     private var activity = VolumeInactivity()
     private var checking = false
     private var inventoryRead: Task<[ListedVolume], Error>?
-    private var checkCompletion: CheckedContinuation<Void, Never>?
-    private(set) var quitting = false
+    private var checkWaiters = [CheckedContinuation<Void, Never>]()
 
     init(snapshot: @escaping (Bool) async throws -> [ListedVolume],
          eject: @escaping (ListedVolume, Bool) async throws -> Void,
@@ -43,7 +42,7 @@ final class BackgroundController {
 
     func tick(options: () -> BackgroundOptions, inBackground: () -> Bool, busy: () -> Bool,
               mayExit: () -> Bool, exit: () -> Void, reportList: (String) -> Void, reportEject: (String) -> Void) async {
-        guard !checking, !quitting, !busy() else { return }
+        guard !checking, !busy() else { return }
         let settings = options()
         if !settings.enabled || !settings.ejectWhenIdle { activity = VolumeInactivity() }
         guard settings.enabled else {
@@ -52,11 +51,7 @@ final class BackgroundController {
         }
         guard settings.ejectWhenIdle || (inBackground() && settings.exitWhenEmpty) else { return }
         checking = true
-        defer {
-            checking = false
-            checkCompletion?.resume()
-            checkCompletion = nil
-        }
+        defer { finishCheck() }
         do {
             let read = Task { try await snapshot(settings.ejectWhenIdle) }
             inventoryRead = read
@@ -64,14 +59,14 @@ final class BackgroundController {
             inventoryRead = nil
             guard !read.isCancelled else { return }
             let volumes = try result.get()
-            guard !quitting, !busy(), options() == settings else { return }
+            guard checkWaiters.isEmpty, !busy(), options() == settings else { return }
             if volumes.isEmpty && inBackground() && settings.exitWhenEmpty && mayExit() { exit(); return }
             if settings.ejectWhenIdle {
                 let active = volumes.filter { $0.publicDetached != true }
                 let idle = activity.idleVolumes(in: active, now: now(), idleMinutes: settings.idleMinutes)
                 if !idle.isEmpty { await beforeAutomaticEject() }
                 for volume in idle {
-                    guard !quitting, !busy(), options() == settings else { return }
+                    guard checkWaiters.isEmpty, !busy(), options() == settings else { return }
                     do { try await eject(volume, settings.forceAutomaticEject) }
                     catch { reportEject("\(volume.source)\n\(error.localizedDescription)") }
                 }
@@ -81,14 +76,22 @@ final class BackgroundController {
         }
     }
 
+    private func finishCheck() {
+        checking = false
+        for waiter in checkWaiters { waiter.resume() }
+        checkWaiters.removeAll()
+    }
+
+    // Sleep and quit can both arrive during an idle check. Only cancel a pending
+    // inventory read, then let each request finish its own eject pass in turn.
     func finishCurrentCheck() async {
         inventoryRead?.cancel()
-        if checking { await withCheckedContinuation { checkCompletion = $0 } }
+        while checking { await withCheckedContinuation { checkWaiters.append($0) } }
     }
 
     func ejectForSleep(options: BackgroundOptions, mayContinue: () -> Bool) async throws {
         guard options.ejectWhenSleeping else { return }
-        guard try await ejectForQuit(force: options.forceAutomaticEject, mayContinue: mayContinue) else {
+        guard try await ejectForQuit(force: options.forceAutomaticEject, includeArrivals: true, mayContinue: mayContinue) else {
             throw NSError(domain: "CrabCrypt", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "CrabCrypt was busy and couldn’t finish ejecting volumes before sleep."
             ])
@@ -97,16 +100,17 @@ final class BackgroundController {
 
     // VeraCrypt gives busy files four seconds to close before its final quit attempt.
     @discardableResult
-    func ejectForQuit(force: Bool, mayContinue: () -> Bool = { true }) async throws -> Bool {
-        quitting = true
-        defer { quitting = false }
+    func ejectForQuit(force: Bool, includeArrivals: Bool = false, mayContinue: () -> Bool = { true }) async throws -> Bool {
         await finishCurrentCheck()
+        checking = true
+        defer { finishCheck() }
         guard mayContinue() else { return false }
         await beforeAutomaticEject()
         var remaining = try await snapshot(false)
         let deadline = now() + 4
         var finalErrors = [String]()
-        attempts: while !remaining.isEmpty {
+        var attempted = Set<ListedVolume.ID>()
+        attempts: repeat {
             let finalAttempt = now() >= deadline
             var failed = [(ListedVolume, String)]()
             for volume in remaining {
@@ -115,14 +119,17 @@ final class BackgroundController {
                     if finalErrors.isEmpty { return false }
                     break attempts
                 }
-                do { try await eject(volume, finalAttempt && force) }
+                let newArrival = includeArrivals && attempted.insert(volume.id).inserted
+                do { try await eject(volume, finalAttempt && force && !newArrival) }
                 catch { failed.append((volume, error.localizedDescription)) }
             }
             if finalAttempt || failed.isEmpty {
                 finalErrors += failed.map(\.1)
-                break
+                guard includeArrivals else { break }
+                failed.removeAll()
+            } else {
+                await waitForRetry()
             }
-            await waitForRetry()
             let current: [ListedVolume]
             do { current = try await snapshot(false) }
             catch {
@@ -137,7 +144,10 @@ final class BackgroundController {
                 finalErrors.append(error)
                 return nil
             }
-        }
+            if includeArrivals {
+                remaining += current.filter { !attempted.contains($0.id) }
+            }
+        } while !remaining.isEmpty
         if !finalErrors.isEmpty {
             throw NSError(domain: "CrabCrypt", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: finalErrors.joined(separator: "\n")])
@@ -152,6 +162,9 @@ final class SystemSleepMonitor {
     // IOKit/IOMessage.h defines these through macros unavailable in Swift.
     static let canSystemSleep: UInt32 = 0xe000_0270
     static let systemWillSleep: UInt32 = 0xe000_0280
+    static let systemWillNotSleep: UInt32 = 0xe000_0290
+    static let systemHasPoweredOn: UInt32 = 0xe000_0300
+    var resumeAfterSleep: (@MainActor () -> Void)?
 
     private var service: io_connect_t = 0
     private var port: IONotificationPortRef?
@@ -178,6 +191,8 @@ final class SystemSleepMonitor {
 
     func handlePowerMessage(_ message: UInt32, acknowledge: @escaping () -> Void) {
         switch message {
+        case Self.systemHasPoweredOn, Self.systemWillNotSleep:
+            resumeAfterSleep?()
         case Self.canSystemSleep:
             acknowledge()
         case Self.systemWillSleep:
@@ -193,6 +208,14 @@ final class SystemSleepMonitor {
 
     func finishPendingSleep() async {
         await pendingSleep?.value
+    }
+
+    func afterPendingSleep(_ completion: @escaping @MainActor () -> Void) {
+        guard pendingSleep != nil else { completion(); return }
+        Task {
+            await finishPendingSleep()
+            completion()
+        }
     }
 
     func stopMonitoring() {

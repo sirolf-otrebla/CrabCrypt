@@ -9,6 +9,7 @@ struct AppSessionsTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
+        try await checkPendingMountsBeforeSleep(dir)
         try await multiWindowQuit(dir)
         try await closedProtectionWarning(dir)
         try await closedEjectFailure(dir)
@@ -67,6 +68,21 @@ struct AppSessionsTests {
             precondition(FilesystemOperation.check.available(for: volume))
             precondition(FilesystemOperation.repair.available(for: volume) == writable)
         }
+    }
+
+    @MainActor private static func checkPendingMountsBeforeSleep(_ dir: URL) async throws {
+        let sessions = AppSessions<String>()
+        let helper = URL(fileURLWithPath: "macos/tests/worker.py")
+        let path = dir.appendingPathComponent("cancel-attach").path
+        let mount = sessions.workspace(UUID(), selection: path, mount: MountSession { _, _ in }).mount
+        mount.mount(helper: helper, path: path, password: "test", pim: "", backup: false, prf: nil, keyfiles: [])
+        try await wait("mount to begin attaching") { mount.phase == .attaching }
+        MountSession.pausedForSleep = true
+        defer { MountSession.pausedForSleep = false }
+        await sessions.cancelPendingMounts()
+        precondition(mount.phase == .idle)
+        mount.mount(helper: helper, path: path, password: "test", pim: "", backup: false, prf: nil, keyfiles: [])
+        precondition(mount.phase == .idle && mount.message?.contains("sleep") == true)
     }
 
     @MainActor private static func multiWindowQuit(_ dir: URL) async throws {
