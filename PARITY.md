@@ -55,7 +55,7 @@ A dash in **Verified** means no recorded result. A dash in **Still open** means 
 | U03 | Run in the background | Mac tests cover [menu bar settings and idle eject](macos/tests/BackgroundTests.swift) and [blocked quits](macos/tests/AppSessionsTests.swift). A busy volume stayed mounted until retry. Saved edits survived remount after simulated sleep and idle events on live mounts. | Verify physical sleep, logout, shutdown and menu bar interaction after the last eject. See M06 for intermittent delays. |
 | U04 | Use Windows shortcuts | — | Check drive assignments, mounting at logon, hotkeys and cache controls. |
 | U05 | Run diagnostics | [Self-tests, vectors and benchmarks](tests/diagnostics.rs) ran with hardware and software AES on Apple silicon. | Compare timing and units across architectures and test Windows commands. |
-| U06 | Use Help and translations | The Mac app includes [offline Help](macos/HelpGuide.swift). Choosing Italian in macOS app language settings translates the main menus, mounting, eject and standard creation screens. | Translate advanced screens and Help, add remaining languages and test keyboard and VoiceOver access. |
+| U06 | Use Help and accessibility features | The Mac app includes [offline Help](macos/HelpGuide.swift). Choosing Italian in macOS app language settings translates the main menus, mounting, eject and standard creation screens. | Test keyboard and VoiceOver access. |
 | U07 | Control window sharing | Mac settings and launch options change AppKit sharing flags. ScreenCaptureKit can still capture windows. | Check Windows secure desktop, memory protection and cache controls. |
 
 ## Command-line interfaces and SDK
