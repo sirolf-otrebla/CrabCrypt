@@ -109,13 +109,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         volumeManager.onProtectionWarning = { [weak self] in self?.showProtectionWarnings() }
         observeActiveProtection()
         favoriteArrivals.observeFavorites(in: favorites) { [weak self] entry, attachment in
-            guard let self else { return }
-            Task {
-                await self.favoriteMountBatch.waitForBatch()
-                guard self.favoriteArrivals.isConnected(attachment),
-                      let open = self.openWindow, let dismiss = self.dismissWindow else { return }
-                self.mountFavorites(entry, attachment: attachment, using: open, dismiss: dismiss)
-            }
+            self?.favoriteArrivals.queueArrival(entry, attachment: attachment)
+            self?.presentFavoriteArrivals()
         }
         let preferences = BackgroundPreferences.shared
         preferences.sleepMonitoringAvailable = sleepMonitor.startMonitoring()
@@ -183,6 +178,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     func installWindowActions(_ open: OpenWindowAction, dismiss: DismissWindowAction) {
         openWindow = open
         dismissWindow = dismiss
+        presentFavoriteArrivals()
         if !pendingKeyfileTools.isEmpty || pendingHeaderTool != nil || !pendingVolumeReports.isEmpty
             || pendingDeviceScan || !pendingFavoriteMounts.isEmpty || !pendingDocuments.isEmpty || !pendingMountFiles.isEmpty {
             Task { presentPendingRequests() }
@@ -479,7 +475,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hasMountFileRequest: Bool { activeMountFile != nil || !pendingMountFiles.isEmpty }
 
     private var hasPendingMountRequest: Bool {
-        hasMountFileRequest || !routingMountCommands.isEmpty || pendingDocuments.contains { $0.mountReply != nil }
+        favoriteArrivals.hasPendingArrivals || hasMountFileRequest || !routingMountCommands.isEmpty || pendingDocuments.contains { $0.mountReply != nil }
     }
 
     private var documentWindows: [NSWindow] {
@@ -529,6 +525,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             open(id: "volume", value: UUID())
         }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private var canPresentFavoriteArrivals: Bool { !quitPending }
+
+    private func presentFavoriteArrivals() {
+        guard favoriteArrivals.hasPendingArrivals, canPresentFavoriteArrivals,
+              let openWindow, let dismissWindow else { return }
+        Task {
+            await favoriteArrivals.presentArrivals(after: favoriteMountBatch, canPresent: { self.canPresentFavoriteArrivals }) {
+                self.mountFavorites($0, attachment: $1, using: openWindow, dismiss: dismissWindow)
+            }
+        }
     }
 
     func mountFavorites(_ selected: FavoriteVolume?, preset: MountPreset = MountPreset(), attachment: UInt64? = nil,
@@ -677,6 +685,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             sender.reply(toApplicationShouldTerminate: canTerminate)
             if !canTerminate {
                 self.presentPendingRequests()
+                self.presentFavoriteArrivals()
                 if !self.volumeManager.protectionWarnings.isEmpty { self.showProtectionWarnings() }
                 Task { await self.checkActiveProtection() }
             }
