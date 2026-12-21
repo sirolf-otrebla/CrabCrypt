@@ -26,8 +26,7 @@ final class BackgroundController {
     private var activity = VolumeInactivity()
     private var checking = false
     private var inventoryRead: Task<[ListedVolume], Error>?
-    private var checkCompletion: CheckedContinuation<Void, Never>?
-    private(set) var quitting = false
+    private var checkWaiters = [CheckedContinuation<Void, Never>]()
 
     init(snapshot: @escaping (Bool) async throws -> [ListedVolume],
          eject: @escaping (ListedVolume, Bool) async throws -> Void,
@@ -43,7 +42,7 @@ final class BackgroundController {
 
     func tick(options: () -> BackgroundOptions, inBackground: () -> Bool, busy: () -> Bool,
               mayExit: () -> Bool, exit: () -> Void, reportList: (String) -> Void, reportEject: (String) -> Void) async {
-        guard !checking, !quitting, !busy() else { return }
+        guard !checking, !busy() else { return }
         let settings = options()
         if !settings.enabled || !settings.ejectWhenIdle { activity = VolumeInactivity() }
         guard settings.enabled else {
@@ -52,11 +51,7 @@ final class BackgroundController {
         }
         guard settings.ejectWhenIdle || (inBackground() && settings.exitWhenEmpty) else { return }
         checking = true
-        defer {
-            checking = false
-            checkCompletion?.resume()
-            checkCompletion = nil
-        }
+        defer { finishCheck() }
         do {
             let read = Task { try await snapshot(settings.ejectWhenIdle) }
             inventoryRead = read
@@ -64,14 +59,14 @@ final class BackgroundController {
             inventoryRead = nil
             guard !read.isCancelled else { return }
             let volumes = try result.get()
-            guard !quitting, !busy(), options() == settings else { return }
+            guard checkWaiters.isEmpty, !busy(), options() == settings else { return }
             if volumes.isEmpty && inBackground() && settings.exitWhenEmpty && mayExit() { exit(); return }
             if settings.ejectWhenIdle {
                 let active = volumes.filter { $0.publicDetached != true }
                 let idle = activity.idleVolumes(in: active, now: now(), idleMinutes: settings.idleMinutes)
                 if !idle.isEmpty { await beforeAutomaticEject() }
                 for volume in idle {
-                    guard !quitting, !busy(), options() == settings else { return }
+                    guard checkWaiters.isEmpty, !busy(), options() == settings else { return }
                     do { try await eject(volume, settings.forceAutomaticEject) }
                     catch { reportEject("\(volume.source)\n\(error.localizedDescription)") }
                 }
@@ -81,9 +76,17 @@ final class BackgroundController {
         }
     }
 
+    private func finishCheck() {
+        checking = false
+        for waiter in checkWaiters { waiter.resume() }
+        checkWaiters.removeAll()
+    }
+
+    // Sleep and quit can both arrive during an idle check. Only cancel a pending
+    // inventory read, then let each request finish its own eject pass in turn.
     func finishCurrentCheck() async {
         inventoryRead?.cancel()
-        if checking { await withCheckedContinuation { checkCompletion = $0 } }
+        while checking { await withCheckedContinuation { checkWaiters.append($0) } }
     }
 
     func ejectForSleep(options: BackgroundOptions, mayContinue: () -> Bool) async throws {
@@ -98,9 +101,9 @@ final class BackgroundController {
     // VeraCrypt gives busy files four seconds to close before its final quit attempt.
     @discardableResult
     func ejectForQuit(force: Bool, mayContinue: () -> Bool = { true }) async throws -> Bool {
-        quitting = true
-        defer { quitting = false }
         await finishCurrentCheck()
+        checking = true
+        defer { finishCheck() }
         guard mayContinue() else { return false }
         await beforeAutomaticEject()
         var remaining = try await snapshot(false)
@@ -193,6 +196,14 @@ final class SystemSleepMonitor {
 
     func finishPendingSleep() async {
         await pendingSleep?.value
+    }
+
+    func afterPendingSleep(_ completion: @escaping @MainActor () -> Void) {
+        guard pendingSleep != nil else { completion(); return }
+        Task {
+            await finishPendingSleep()
+            completion()
+        }
     }
 
     func stopMonitoring() {

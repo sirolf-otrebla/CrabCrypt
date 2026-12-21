@@ -85,7 +85,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     )
 
     private lazy var sleepMonitor = SystemSleepMonitor { [weak self] in
-        guard let self, !self.quitPending else { return }
+        guard let self else { return }
         do {
             try await self.background.ejectForSleep(options: BackgroundPreferences.shared.options) {
                 self.activeTool == nil && self.sessions.writingWorkspaceID == nil && !self.volumeManager.isEjecting()
@@ -661,7 +661,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             return true
         }
         guard mayQuit() else { return .terminateCancel }
-        let reply: (Bool) -> Void = { allowed in
+        let finishQuit: (Bool) -> Void = { allowed in
             if allowed && !self.volumeManager.protectionWarnings.isEmpty {
                 let alert = NSAlert()
                 alert.alertStyle = .warning
@@ -680,6 +680,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 if !self.volumeManager.protectionWarnings.isEmpty { self.showProtectionWarnings() }
                 Task { await self.checkActiveProtection() }
             }
+        }
+        let reply: (Bool) -> Void = { allowed in
+            self.sleepMonitor.afterPendingSleep { finishQuit(allowed) }
         }
         quitPending = true
         Task {

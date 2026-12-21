@@ -148,6 +148,7 @@ struct BackgroundTests {
         try await checkSystemSleep()
         try await cancelInventoryReadDuringQuit()
         try await waitForCommittedEjectDuringQuit()
+        try await checkSleepDuringQuit()
         try activeProtectionWarnings()
         try await workerArguments()
         print("Background settings, window close, inactive volumes, guarded quit and busy workers passed.")
@@ -287,11 +288,18 @@ struct BackgroundTests {
         }
         var startingQuit = enteredQuit.stream.makeAsyncIterator()
         _ = await startingQuit.next()
+        let sleeping = Task {
+            enteredQuit.continuation.yield(())
+            await monitor.finishCurrentCheck()
+            events.append("sleep")
+        }
+        _ = await startingQuit.next()
         precondition(events.isEmpty)
         releaseEject.continuation.yield(())
         await ejecting.value
         await quitting.value
-        precondition(events == ["eject", "quit"])
+        await sleeping.value
+        precondition(events.first == "eject" && events.dropFirst().sorted() == ["quit", "sleep"])
     }
 
     @MainActor static func quitReportsIncompleteEject() async throws {
@@ -455,5 +463,60 @@ struct BackgroundTests {
         precondition(notices == 2 && manager.protectionWarnings.count == 1)
         manager.reportActiveProtection([affected, other])
         precondition(notices == 3 && manager.protectionWarnings.count == 1)
+    }
+
+    @MainActor private static func checkSleepDuringQuit() async throws {
+        for ejectOnQuit in [false, true] {
+            var options = BackgroundOptions()
+            options.ejectWhenQuitting = ejectOnQuit
+            options.ejectWhenSleeping = true
+            let quitBusy = AsyncStream<Void>.makeStream()
+            let sleepStarted = AsyncStream<Void>.makeStream()
+            let finished = AsyncStream<Void>.makeStream()
+            var events = [String]()
+            var rows = [try row(slot: 1, id: "busy")]
+            var now = 0.0
+            let controller = BackgroundController(snapshot: { _ in rows }, eject: { _, force in
+                if ejectOnQuit && !force { throw Busy() }
+                events.append("eject")
+                rows.removeAll()
+            }, now: { now }, waitForRetry: {
+                now += 4
+                if events.isEmpty {
+                    events.append("quit busy")
+                    quitBusy.continuation.yield(())
+                    var started = sleepStarted.stream.makeAsyncIterator()
+                    _ = await started.next()
+                }
+            })
+            let monitor = SystemSleepMonitor { [options] in
+                events.append("sleep")
+                sleepStarted.continuation.yield(())
+                do { try await controller.ejectForSleep(options: options, mayContinue: { true }) }
+                catch { preconditionFailure(error.localizedDescription) }
+            }
+            if options.ejectWhenQuitting {
+                let quit = Task {
+                    do {
+                        try await controller.ejectForQuit(force: false)
+                        preconditionFailure("Quit forced an open file")
+                    } catch { precondition(error.localizedDescription == "Volume in use") }
+                }
+                var busy = quitBusy.stream.makeAsyncIterator()
+                _ = await busy.next()
+                monitor.handlePowerMessage(SystemSleepMonitor.systemWillSleep) { events.append("ack") }
+                await quit.value
+            } else {
+                monitor.handlePowerMessage(SystemSleepMonitor.systemWillSleep) { events.append("ack") }
+            }
+            monitor.afterPendingSleep {
+                events.append("reply")
+                finished.continuation.yield(())
+            }
+            var completed = finished.stream.makeAsyncIterator()
+            _ = await completed.next()
+            let expected = (ejectOnQuit ? ["quit busy"] : []) + ["sleep", "eject", "ack", "reply"]
+            precondition(events == expected && rows.isEmpty)
+        }
     }
 }
