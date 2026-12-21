@@ -123,10 +123,14 @@ struct FavoriteVolume: Codable, Identifiable, Equatable {
     var id = UUID()
     var source: FavoriteSource {
         didSet {
-            if !source.sameVolume(as: oldValue) { mountOnArrival = false }
+            if !source.sameVolume(as: oldValue) {
+                mountOnArrival = false
+                mountAtLogin = false
+            }
             if source != oldValue { originalPath = nil; lastDevicePath = nil }
         }
     }
+    var mountAtLogin = false
     var mountOnArrival = false
     var supportsArrival: Bool {
         if case .disk(_, .media) = source { return true }
@@ -173,6 +177,7 @@ struct FavoriteVolume: Codable, Identifiable, Equatable {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         id = try fields.decode(UUID.self, forKey: .id)
         source = try fields.decode(FavoriteSource.self, forKey: .source)
+        mountAtLogin = try fields.decodeIfPresent(Bool.self, forKey: .mountAtLogin) ?? false
         mountOnArrival = try fields.decodeIfPresent(Bool.self, forKey: .mountOnArrival) ?? false
         readOnly = try fields.decode(Bool.self, forKey: .readOnly)
         slot = try fields.decodeIfPresent(Int.self, forKey: .slot)
@@ -257,23 +262,40 @@ final class FavoriteArrivals {
     private var pending: [(favorite: FavoriteVolume, attachment: UInt64)] = []
     private var presenting = false
 
-    var hasPendingArrivals: Bool { !pending.isEmpty }
+    private var loginPending = false
+
+    var hasPendingArrivals: Bool { loginPending || !pending.isEmpty }
+
+    func queueLogin() {
+        loginPending = true
+    }
+
+    // Disk Arbitration can announce the same attachment before or after its login prompt opens.
+    func handleLoginAttachment(_ id: UInt64) {
+        pending.removeAll { $0.attachment == id }
+        connected?.insert(id)
+    }
 
     func queueArrival(_ favorite: FavoriteVolume, attachment: UInt64) {
         pending.append((favorite, attachment))
     }
 
     func presentArrivals(after batch: FavoriteMountBatch, canPresent: () -> Bool,
-                         mount: (FavoriteVolume, UInt64) -> Void) async {
+                         mountLogin: () -> Void, mount: (FavoriteVolume, UInt64) -> Void) async {
         guard !presenting else { return }
         presenting = true
         defer { presenting = false }
-        while !pending.isEmpty && canPresent() {
+        while hasPendingArrivals && canPresent() {
             await batch.waitForBatch()
             // Quit can begin while another favorite is waiting for its password.
-            guard !pending.isEmpty, canPresent() else { return }
-            let arrival = pending.removeFirst()
-            mount(arrival.favorite, arrival.attachment)
+            guard canPresent() else { return }
+            if loginPending {
+                loginPending = false
+                mountLogin()
+            } else if !pending.isEmpty {
+                let arrival = pending.removeFirst()
+                mount(arrival.favorite, arrival.attachment)
+            }
         }
     }
 
@@ -300,6 +322,7 @@ final class FavoriteArrivals {
     func stopObserving() {
         changes.stop()
         subscription = nil
+        loginPending = false
         scan?.cancel()
         pending.removeAll()
     }
@@ -343,6 +366,7 @@ enum FavoritesError: LocalizedError {
 @MainActor
 final class FavoritesStore: ObservableObject {
     @Published private(set) var favorites: [FavoriteVolume] = []
+    var loginFavorites: [FavoriteVolume] { favorites.filter(\.mountAtLogin) }
     @Published var errorMessage: String?
     private let file: URL
 
@@ -427,6 +451,7 @@ final class FavoritesStore: ObservableObject {
             for var entry in entries {
                 if let previous = list.first(where: { $0.source.sameVolume(as: entry.source) }) {
                     entry.id = previous.id
+                    entry.mountAtLogin = previous.mountAtLogin
                     entry.mountOnArrival = previous.mountOnArrival
                     list.removeAll { $0.source.sameVolume(as: entry.source) }
                 }
@@ -693,6 +718,15 @@ private struct FavoriteEditor: View {
                 }
             }
             Toggle("Always mount read-only", isOn: $original.readOnly)
+            if case .unverifiedDisk = original.source {
+                Text("Choose the disk before enabling automatic mounting.").foregroundStyle(.secondary)
+            } else {
+                Toggle("Mount at login", isOn: $original.mountAtLogin)
+                if original.mountAtLogin {
+                    Text("Enable “Launch CrabCrypt at login” in Background settings. CrabCrypt will ask you to unlock this volume if needed.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
             if original.supportsArrival {
                 Toggle("Mount when this drive is connected", isOn: $original.mountOnArrival)
                 Text("Keep CrabCrypt running. If needed, it will ask you to unlock the volume.")
