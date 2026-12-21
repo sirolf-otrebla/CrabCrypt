@@ -86,8 +86,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private lazy var sleepMonitor = SystemSleepMonitor { [weak self] in
         guard let self else { return }
+        let options = BackgroundPreferences.shared.options
+        guard options.ejectWhenSleeping else { return }
+        MountSession.pausedForSleep = true
+        self.favoriteMountBatch.cancel()
+        await self.autoMountDevices.cancelAndWait()
+        await self.combinedDeviceStage?.scan.cancelAndWait()
+        await self.favoriteMountBatch.cancelAndWait()
+        await self.sessions.cancelPendingMounts()
         do {
-            try await self.background.ejectForSleep(options: BackgroundPreferences.shared.options) {
+            try await self.background.ejectForSleep(options: options) {
                 self.activeTool == nil && self.sessions.writingWorkspaceID == nil && !self.volumeManager.isEjecting()
             }
         } catch {
@@ -113,6 +121,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.presentFavoriteArrivals()
         }
         let preferences = BackgroundPreferences.shared
+        sleepMonitor.resumeAfterSleep = { [weak self] in
+            MountSession.pausedForSleep = false
+            self?.presentFavoriteArrivals()
+        }
         preferences.sleepMonitoringAvailable = sleepMonitor.startMonitoring()
         if !preferences.sleepMonitoringAvailable && preferences.options.ejectWhenSleeping {
             reportBackgroundEjectError("CrabCrypt couldn’t monitor system sleep for automatic eject.")
@@ -527,7 +539,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private var canPresentFavoriteArrivals: Bool { !quitPending }
+    private var canPresentFavoriteArrivals: Bool { !quitPending && !MountSession.pausedForSleep }
 
     private func presentFavoriteArrivals() {
         guard favoriteArrivals.hasPendingArrivals, canPresentFavoriteArrivals,
@@ -541,7 +553,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func mountFavorites(_ selected: FavoriteVolume?, preset: MountPreset = MountPreset(), attachment: UInt64? = nil,
                         using open: OpenWindowAction, dismiss: DismissWindowAction) {
-        guard !quitPending && !favoriteMountBatch.running else { return }
+        guard !quitPending && !MountSession.pausedForSleep && !favoriteMountBatch.running else { return }
         do {
             let entries: [FavoriteVolume]
             if selected == nil, let profileFile = preset.profileFavoritesFile {

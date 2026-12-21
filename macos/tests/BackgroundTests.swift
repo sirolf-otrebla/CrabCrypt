@@ -146,6 +146,7 @@ struct BackgroundTests {
         try await failedWriteDuringQuit()
         try await quitReportsIncompleteEject()
         try await checkSystemSleep()
+        try await checkSleepArrivals()
         try await cancelInventoryReadDuringQuit()
         try await waitForCommittedEjectDuringQuit()
         try await checkSleepDuringQuit()
@@ -186,6 +187,47 @@ struct BackgroundTests {
         precondition(exits == 1)
     }
 
+    @MainActor private static func checkSleepArrivals() async throws {
+        var settings = BackgroundOptions()
+        settings.ejectWhenSleeping = true
+        settings.forceAutomaticEject = false
+        let first = try row(slot: 1, id: "first")
+        let second = try row(slot: 1, id: "replacement")
+        let third = try row(slot: 2, id: "late")
+        var rows = [ListedVolume]()
+        var attempts = [String]()
+        let controller = BackgroundController(snapshot: { _ in
+            defer { if rows.isEmpty { rows = [first] } }
+            return rows
+        }, eject: { volume, force in
+            precondition(!force)
+            attempts.append(volume.id)
+            switch volume.id {
+            case first.id: rows = [second]
+            case second.id: rows.append(third)
+            default: break
+            }
+        })
+        try await controller.ejectForSleep(options: settings, mayContinue: { true })
+        precondition(attempts == [first.id, second.id, third.id], "Sleep missed a late mount or repeated a successful eject")
+
+        var time: TimeInterval = 0
+        attempts.removeAll()
+        rows = [first]
+        settings.forceAutomaticEject = true
+        let busy = BackgroundController(snapshot: { _ in rows }, eject: { volume, force in
+            precondition(force == (volume.id == first.id && time >= 4))
+            attempts.append(volume.id)
+            if volume.id == first.id { throw Busy() }
+        }, now: { time }, waitForRetry: { time += 4; rows.append(third) })
+        do {
+            try await busy.ejectForSleep(options: settings, mayContinue: { true })
+            preconditionFailure("A late mount hid a busy volume")
+        } catch {
+            precondition(error.localizedDescription == "Volume in use" && attempts == [first.id, first.id, third.id])
+        }
+    }
+
     @MainActor private static func checkSystemSleep() async throws {
         var settings = BackgroundOptions()
         settings.ejectWhenQuitting = false
@@ -209,6 +251,13 @@ struct BackgroundTests {
         monitor.handlePowerMessage(SystemSleepMonitor.systemWillSleep) { events.append("ack") }
         await monitor.finishPendingSleep()
         precondition(events == ["allow", "clear", "normal", "ack"])
+
+        var resumed = 0
+        monitor.resumeAfterSleep = { resumed += 1 }
+        for message in [SystemSleepMonitor.systemHasPoweredOn, SystemSleepMonitor.systemWillNotSleep] {
+            monitor.handlePowerMessage(message) { preconditionFailure("Wake needs no acknowledgement") }
+        }
+        precondition(resumed == 2)
 
         var writing = false
         let busy = BackgroundController(snapshot: { _ in [volume] }, eject: { _, force in
