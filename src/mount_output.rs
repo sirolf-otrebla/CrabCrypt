@@ -57,6 +57,13 @@ impl MountOutput {
     }
 
     #[cfg(target_os = "macos")]
+    pub(super) fn source_disconnected(&self) {
+        if self.eject_events {
+            let _ = write_json(json!({ "event": "source_disconnected" }));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn public_disk_detached(&self) {
         if self.eject_events {
             let _ = write_json(json!({ "event": "public_disk_detached" }));

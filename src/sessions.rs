@@ -391,6 +391,11 @@ impl Session {
         self.greeting["filesystem_read_only"] = read_only.into();
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn mark_source_disconnected(&mut self) {
+        self.greeting["source_disconnected"] = true.into();
+    }
+
     fn mark_public_disk_detached(&mut self) {
         self.greeting["public_detached"] = true.into();
         self.greeting["device"] = "".into();

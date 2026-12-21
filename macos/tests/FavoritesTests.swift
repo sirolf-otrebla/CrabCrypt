@@ -42,7 +42,7 @@ struct FavoritesTests {
         try check((try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)?.intValue == 0o600,
                   "Favorites should be accessible only to their owner")
         let json = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [[String: Any]]
-        let permitted = Set(["id", "source", "readOnly", "slot", "mountPoint", "noFilesystem", "systemScope", "mountOnArrival"])
+        let permitted = Set(["id", "source", "readOnly", "slot", "mountPoint", "noFilesystem", "systemScope", "mountOnArrival", "mountAtLogin"])
         try check(json.allSatisfy { Set($0.keys).isSubset(of: permitted) }, "Unexpected stored mount options")
         guard case .file(let resolved) = try changed.resolve() else { throw Failure(message: "Lost file favorite") }
         let selected = try FileManager.default.attributesOfItem(atPath: resolved.path)
@@ -61,6 +61,7 @@ struct FavoritesTests {
         try check(FavoritesStore(file: file).favorites == reopened.favorites, "Failed edit changed the store")
 
         try checkDiskIdentity(in: directory)
+        try await checkLoginFavorites(in: directory)
         try await checkDeferredArrivals()
         try await checkMigration(directory, existingFile: third)
         try await cancelledBatch(directory)
@@ -528,12 +529,13 @@ struct FavoritesTests {
         let updated = try edited.xml()
         try check(updated.path == existingFile.path && updated.mountPoint == directory.path, "Editing kept stale XML paths")
 
-        func listed(_ source: String, folder: String, id: UInt64? = nil, publicDetached: Bool = false) throws -> ListedVolume {
+        func listed(_ source: String, folder: String, id: UInt64? = nil, publicDetached: Bool = false, disconnected: Bool = false) throws -> ListedVolume {
             var json: [String: Any] = ["source": source, "slot": 6, "session_id": "session", "device": "/dev/disk123",
                                       "mount_point": folder, "read_only": false, "system_scope": true]
             if !folder.isEmpty { json["custom_mount_point"] = folder }
             if let id { json["source_device_id"] = id }
             if publicDetached { json["public_detached"] = true }
+            if disconnected { json["source_disconnected"] = true }
             return try JSONDecoder().decode(ListedVolume.self, from: JSONSerialization.data(withJSONObject: json))
         }
         try store.addMounted([listed(existingFile.path, folder: directory.path)])
@@ -553,6 +555,10 @@ struct FavoritesTests {
                   "A favorite batch must skip mounted volumes and report each missing favorite")
         let auto = FavoritesStore(file: directory.appendingPathComponent("auto/Favorites.json"))
         try auto.save(file: existingFile, readOnly: true, slot: nil)
+        let disconnected = try listed(existingFile.path, folder: "", disconnected: true)
+        try auto.addMounted([disconnected])
+        try check(auto.favorites.first?.noFilesystem == false && auto.favorites.first?.mounted(in: [disconnected]) == nil,
+                  "A disconnected drive replaced the saved favorite or prevented mounting it again.")
         let rawOnly = try await runBatch(auto.favorites, snapshot: { [try listed(existingFile.path, folder: "")] }) { _, _ in
             throw Failure(message: "Tried to mount a device-only volume twice")
         }
@@ -581,6 +587,102 @@ struct FavoritesTests {
         catch FavoritesError.removed { }
     }
 
+    @MainActor private static func checkLoginFavorites(in directory: URL) async throws {
+        let path = directory.appendingPathComponent("LoginFavorites.json")
+        let first = directory.appendingPathComponent("Second.hc")
+        let second = directory.appendingPathComponent("Third.hc")
+        let store = FavoritesStore(file: path)
+        try store.save(file: first, readOnly: true, slot: 2)
+        try store.save(file: second, readOnly: false, slot: 3)
+        try check(store.loginFavorites.isEmpty, "New favorites mounted at login without opting in")
+        var legacy = try JSONSerialization.jsonObject(with: Data(contentsOf: path)) as! [[String: Any]]
+        legacy[0].removeValue(forKey: "mountAtLogin")
+        try JSONSerialization.data(withJSONObject: legacy).write(to: path)
+        let migrated = FavoritesStore(file: path)
+        try check(migrated.favorites == store.favorites, "Legacy favorites changed their login behavior")
+        var selected = store.favorites[1]
+        selected.mountAtLogin = true
+        try store.edit(selected)
+        try store.save(file: second, readOnly: false, slot: 3)
+        let reopened = FavoritesStore(file: path)
+        try check(reopened.loginFavorites == [selected], "Login must preserve the selected favorite and mount options")
+        selected.source = .file(first)
+        try check(!selected.mountAtLogin, "Replacing a volume transferred its login opt-in")
+
+        let disk = ExternalDiskChoice(id: 312, name: "Login", detail: "", deviceURL: URL(fileURLWithPath: "/dev/disk8s1"), isPartition: true)
+        let identity = FavoriteDiskID.media(UUID(), partition: true)
+        var favorite = FavoriteVolume(source: .disk(name: disk.name, identity: identity), readOnly: true, slot: nil)
+        favorite.mountOnArrival = true
+        favorite.mountAtLogin = true
+        let arrivals = FavoriteArrivals()
+        let batch = FavoriteMountBatch()
+        var attempts = [UUID]()
+        var connections = [UInt64]()
+        let connect: (Bool) -> Void = { attached in
+            arrivals.updateConnections(attached ? [disk] : [], favorites: [favorite],
+                                       identify: { _ in identity }, mount: arrivals.queueArrival)
+        }
+        let mountLogin: () -> Void = {
+            batch.start(reopened.loginFavorites + [favorite], snapshot: { [] }, mount: { entry in
+                attempts.append(entry.id)
+                if entry == favorite { arrivals.handleLoginAttachment(disk.id) }
+                return true
+            }, report: { _ in })
+        }
+        let present: @MainActor (Bool) async -> Void = { ready in
+            await arrivals.presentArrivals(after: batch, canPresent: { ready }, mountLogin: mountLogin,
+                                           mount: { _, id in connections.append(id) })
+            await batch.waitForBatch()
+        }
+        connect(false)
+        arrivals.queueLogin()
+        await present(false)
+        try check(arrivals.hasPendingArrivals && attempts.isEmpty, "Login was lost while the app could not present")
+        connect(true)
+        await present(true)
+        await present(true)
+        try check(attempts == [selected.id, favorite.id] && connections.isEmpty, "Login and arrival opened duplicate prompts")
+        connect(false)
+        arrivals.queueLogin()
+        await present(true)
+        connect(true)
+        await present(true)
+        try check(connections.isEmpty, "A delayed connection event repeated the login request")
+        connect(false)
+        connect(true)
+        await present(true)
+        try check(connections == [disk.id], "Login suppressed a later reconnection")
+
+        for name in ["Removed.hc", "Changed.hc"] {
+            let item = directory.appendingPathComponent(name)
+            try Data().write(to: item)
+            try store.save(file: item, readOnly: false, slot: nil)
+        }
+        for var entry in store.favorites {
+            entry.mountAtLogin = true
+            try store.edit(entry)
+        }
+        let queued = store.loginFavorites
+        var attempted = [FavoriteVolume]()
+        var failures = [String]()
+        batch.start(queued, loginStore: store, snapshot: { [] }, mount: { entry in
+            attempted.append(entry)
+            if entry == queued[0] {
+                var disabled = queued[1]
+                disabled.mountAtLogin = false
+                try store.edit(disabled)
+                try store.remove(queued[2].id)
+                var changed = queued[3]
+                changed.readOnly = true
+                try store.edit(changed)
+            }
+            return true
+        }, report: { failures = $0 })
+        await batch.waitForBatch()
+        try check(failures.isEmpty && attempted == store.loginFavorites && attempted.count == 2 && attempted.last?.readOnly == true,
+                  "A login batch ignored favorites edited while waiting for credentials")
+    }
+
     @MainActor private static func checkDeferredArrivals() async throws {
         let disk = ExternalDiskChoice(id: 301, name: "Favorite", detail: "", deviceURL: URL(fileURLWithPath: "/dev/disk8s1"), isPartition: true)
         let identity = FavoriteDiskID.media(UUID(), partition: true)
@@ -596,24 +698,24 @@ struct FavoritesTests {
         }
         connect(false)
         connect(true)
-        await arrivals.presentArrivals(after: batch, canPresent: { false }, mount: mount)
+        await arrivals.presentArrivals(after: batch, canPresent: { false }, mountLogin: {}, mount: mount)
         try check(attempts.isEmpty && arrivals.hasPendingArrivals, "An arrival during Quit must wait for its outcome")
 
         var quitting = false
         batch.start([favorite], snapshot: { [] }, mount: { _ in quitting = true; return false }, report: { _ in })
-        await arrivals.presentArrivals(after: batch, canPresent: { !quitting }, mount: mount)
+        await arrivals.presentArrivals(after: batch, canPresent: { !quitting }, mountLogin: {}, mount: mount)
         try check(quitting && attempts.isEmpty && arrivals.hasPendingArrivals, "Quit during a batch lost an arrival")
         quitting = false
         for _ in 0..<2 {
             connect(true)
-            await arrivals.presentArrivals(after: batch, canPresent: { !quitting }, mount: mount)
+            await arrivals.presentArrivals(after: batch, canPresent: { !quitting }, mountLogin: {}, mount: mount)
         }
         try check(attempts == [disk.id] && !arrivals.hasPendingArrivals, "A canceled Quit should resume the arrival exactly once")
 
         connect(false)
         connect(true)
         connect(false)
-        await arrivals.presentArrivals(after: batch, canPresent: { true }, mount: mount)
+        await arrivals.presentArrivals(after: batch, canPresent: { true }, mountLogin: {}, mount: mount)
         try check(attempts == [disk.id], "A disconnected drive resumed after a canceled Quit")
         let second = ExternalDiskChoice(id: 302, name: "Other", detail: "", deviceURL: URL(fileURLWithPath: "/dev/disk9s1"), isPartition: true)
         let otherID = FavoriteDiskID.media(UUID(), partition: true)
@@ -625,14 +727,14 @@ struct FavoritesTests {
         }
         attempts = []
         connectBoth()
-        await arrivals.presentArrivals(after: batch, canPresent: { true }, mount: mount)
+        await arrivals.presentArrivals(after: batch, canPresent: { true }, mountLogin: {}, mount: mount)
         try check(attempts == [disk.id, second.id], "A second arrival displaced the first")
         connect(false)
         connectBoth()
         other.mountOnArrival = false
         connectBoth()
         attempts = []
-        await arrivals.presentArrivals(after: batch, canPresent: { true }, mount: mount)
+        await arrivals.presentArrivals(after: batch, canPresent: { true }, mountLogin: {}, mount: mount)
         try check(attempts == [disk.id], "An opted-out favorite resumed after Quit")
         connect(false)
         connect(true)

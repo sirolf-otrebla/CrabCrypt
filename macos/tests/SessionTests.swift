@@ -482,16 +482,27 @@ private final class Suite {
         }
     }
 
-    func verifyReadOnlySourceDisconnection() async throws {
+    func verifySourceDisconnection() async throws {
         mount("read-only-source-disconnected", readWrite: true)
-        try await eventually("read-only mount before source disconnect") { self.session.phase == .mounted }
-        try check(session.volume?.readOnly == true, "The fixture must report its actual read-only access.")
-        session.unmount()
         try await eventually("disconnected read-only volume") { self.session.phase == .idle }
-        try check(session.volume == nil
-                  && session.message == "The read-only volume was ejected with an error."
+        try check(session.volume == nil && session.message?.contains("drive disconnected") == true
+                  && session.message?.contains("changes") == false
                   && session.detail?.contains("no longer accessible from its host filesystem") == true,
-                  "The read-only volume did not explain why it went away.")
+                  "A read-only fallback should explain the disconnect without warning about lost writes.")
+
+        mount("busy-source-disconnected", readWrite: true)
+        try await eventually("busy disconnected volume") { self.session.sourceDisconnected && self.session.phase == .mounted }
+        try check(!session.volumeAvailable && session.message?.contains("Close any open files") == true,
+                  "A disconnected drive was still usable while waiting for a client to close.")
+        let before = opened.count
+        session.showInFinder()
+        try check(opened.count == before, "Finder opened a disconnected volume.")
+        session.unmount()
+        try await eventually("disconnected writable volume") { self.session.phase == .idle }
+        try check(!session.sourceDisconnected && session.volume == nil
+                  && session.message?.contains("Reconnect") == true
+                  && session.terminalEjectFailure?.report.contains("changes may not have been saved") == true,
+                  "Missing recovery instructions or write warning after drive disconnection.")
     }
 
     func failures() async throws {
@@ -1355,7 +1366,7 @@ struct SessionTests {
             try await suite.tokenKeyfiles()
             try await suite.importLifecycle()
             try await suite.finalFlushFailure()
-            try await suite.verifyReadOnlySourceDisconnection()
+            try await suite.verifySourceDisconnection()
             try await suite.failures()
             try await suite.createDisk()
             try await suite.createContainer()

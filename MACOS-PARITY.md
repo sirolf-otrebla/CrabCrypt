@@ -40,8 +40,8 @@ Drag keyfiles from Finder into the outer and hidden volume fields. Check that ea
 
 Run the same VeraCrypt scripts unchanged in both CLIs under identical terminal conditions. Compare prompts, standard output, errors and exit codes for token commands, app launch and background operation. With administrator access, compare raw device creation on disposable media. (A01–A04)
 
-## 8. Complete translations and accessibility checks
+## 8. Check accessibility and Help
 
-Italian covers mounting, ejecting and standard container creation. Translate advanced screens and Help, then cover the remaining VeraCrypt languages. Check that support and legal links reach CrabCrypt’s own pages. (U06)
+Check that support and legal links reach CrabCrypt’s own pages. (U06)
 
 Use the keyboard and VoiceOver to create, unlock and recover a volume. Check focus order and where focus returns after cancellation. Compare diagnostics with VeraCrypt and confirm that VoiceOver announces the error and how to proceed. (U05, U06)

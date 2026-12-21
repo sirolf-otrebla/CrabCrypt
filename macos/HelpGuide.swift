@@ -21,7 +21,9 @@ enum HelpTopic: String, CaseIterable, Identifiable {
                 ("Work with files", "Choose **Open in Finder** to browse the mounted disk in a Finder window. On a writable disk, choose **Copy Files…** to copy selected files into its root folder."),
                 ("Mount a favorite on connection", "In **Favorites → Manage Favorites…**, edit a drive or partition and select **Mount when this drive is connected**. This option requires a persistent media ID. Keep CrabCrypt running so it can ask you to unlock the volume when you connect the drive."),
                 ("Keep the menu bar available", "In **Settings → Background**, turn on **Keep CrabCrypt in the menu bar**. To wait for favorite drives even when no volumes are mounted, turn off **Quit in the background when no volumes are mounted**."),
-                ("Eject automatically", "In **Settings → Background**, choose when to eject volumes. You can set an inactivity timer or request eject when your Mac goes to sleep. Turn off **Force automatic eject if files are open** to leave busy volumes mounted."),
+                ("Open favorites at login", "Turn on **Launch CrabCrypt at login** in **Settings → Background**. In **Manage Favorites**, edit each volume you want to open and select **Mount at login**. CrabCrypt asks you to unlock it if needed."),
+                ("Use global shortcuts", "In **Settings → Shortcuts**, choose a key combination to mount all favorites, eject all volumes or wipe cached passwords while another app is active. No shortcuts are assigned until you choose them."),
+                ("Eject automatically", "In **Settings → Background**, choose when to eject volumes. You can set an inactivity timer or eject when your Mac sleeps or locks. Eject on screen lock is off by default. Turn off **Force automatic eject if files are open** to leave busy volumes mounted."),
                 ("Finish", "Close any files on the volume, then choose **Eject Volume**. To manage several mounts, choose **Volumes → Mounted Volumes…**.")
             ]
         case .creation:
@@ -69,6 +71,7 @@ enum HelpTopic: String, CaseIterable, Identifiable {
             ]
         case .releaseNotes:
             [
+                ("CrabCrypt 0.6.0 for macOS", "Choose favorites to open at login, assign global shortcuts and optionally eject volumes when you lock your Mac. If a drive disconnects unexpectedly, CrabCrypt shows which volume is unavailable while it finishes ejecting."),
                 ("CrabCrypt 0.5.0 for macOS", "Mount a favorite drive when you connect it, eject volumes before sleep and quit from the menu bar. If a volume is busy when you choose Quit with eject enabled, close the open files and try again. The text CLI now reports a duplicate mount before asking for a password."),
                 ("CrabCrypt 0.4.0 for macOS", "Volume Header Tools explains how to restore a hidden header independently and reports when it used an embedded copy to create a backup. Recovery checks that the selected volume and backup file still match your choices."),
                 ("CrabCrypt 0.3.0 for macOS", "When mounting an outer volume for writing, enable hidden volume protection and enter the hidden volume credentials. If a write would overwrite hidden data, CrabCrypt warns you and blocks that write and all further writes until you eject the volume."),

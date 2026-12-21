@@ -136,7 +136,7 @@ private enum WorkerEvent: Decodable {
     case unlocking, attaching, mounted(MountedVolume), hiddenProtectionTriggered
     case error(WorkerError, String, dismountReplyDelivered: Bool, publicDetached: Bool)
     case parentReleasePrepared(ready: Bool)
-    case publicDiskDetached
+    case publicDiskDetached, sourceDisconnected
     case tokenPIN(slot: UInt64, retry: Bool)
     case tokenKeyfile(String)
 
@@ -149,6 +149,7 @@ private enum WorkerEvent: Decodable {
         case unlocking, attaching, mounted, error
         case hiddenProtectionTriggered = "hidden_protection_triggered"
         case parentReleasePrepared = "parent_release_prepared"
+        case sourceDisconnected = "source_disconnected"
         case publicDiskDetached = "public_disk_detached"
         case tokenPIN = "token_pin"
         case tokenKeyfile = "token_keyfile"
@@ -161,6 +162,7 @@ private enum WorkerEvent: Decodable {
         case .attaching: self = .attaching
         case .mounted: self = .mounted(try MountedVolume(from: decoder))
         case .hiddenProtectionTriggered: self = .hiddenProtectionTriggered
+        case .sourceDisconnected: self = .sourceDisconnected
         case .publicDiskDetached: self = .publicDiskDetached
         case .parentReleasePrepared:
             self = .parentReleasePrepared(ready: try fields.decode(Bool.self, forKey: .ready))
@@ -185,9 +187,13 @@ final class MountSession: ObservableObject {
     }
 
     static var pausedForSleep = false
+    static var pausedForLock = false
+    static var mountsPaused: Bool { pausedForSleep || pausedForLock }
     @Published private(set) var phase = Phase.idle
     @Published private(set) var volume: MountedVolume?
     @Published private(set) var publicDiskDetached = false
+    @Published private(set) var sourceDisconnected = false
+    var volumeAvailable: Bool { !publicDiskDetached && !sourceDisconnected }
     private(set) var tokenPINCancelled = false
     private var tokenPINDialog: VolumeKeyfiles.MountPINDialog?
     private var cancelTokenRequest: (() -> Void)?
@@ -304,9 +310,11 @@ final class MountSession: ObservableObject {
                tokenPIN: @escaping VolumeKeyfiles.MountPIN = VolumeKeyfiles.promptMountPIN,
                exploreAfterMount: @escaping () -> Bool = { false }, onMounted: (() -> Void)? = nil) {
         guard phase == .idle else { return }
-        guard !Self.pausedForSleep else {
+        guard !Self.mountsPaused else {
             completeMountCommand(.cancelled)
-            showError("CrabCrypt is preparing for sleep. Try again after your Mac wakes.")
+            showError(Self.pausedForLock
+                      ? "CrabCrypt paused mounting while the screen was locked. Try again after unlocking."
+                      : "CrabCrypt is preparing for sleep. Try again after your Mac wakes.")
             return
         }
         tokenPINCancelled = false
@@ -521,7 +529,7 @@ final class MountSession: ObservableObject {
 
     func addFiles(_ files: [URL], to mounted: MountedVolume) async {
         guard let first = files.first, importVolumeID == mounted.id, !addingFiles else { return }
-        guard phase == .mounted, !publicDiskDetached, volume?.id == mounted.id,
+        guard phase == .mounted, volumeAvailable, volume?.id == mounted.id,
               mounted.allowsFilesystemWrites, !hiddenProtectionTriggered,
               let id = mounted.filesystemID else {
             importReport = FileImportReport(failure: "Couldn’t add “\(first.lastPathComponent)”. The volume is no longer available for writing.")
@@ -549,7 +557,7 @@ final class MountSession: ObservableObject {
     }
 
     private func openMountedFolder(onResult: (@MainActor @Sendable (Bool) -> Void)? = nil) {
-        guard phase == .mounted, !publicDiskDetached, let volume, !volume.mountPoint.isEmpty else {
+        guard phase == .mounted, volumeAvailable, let volume, !volume.mountPoint.isEmpty else {
             onResult?(false)
             return
         }
@@ -591,7 +599,7 @@ final class MountSession: ObservableObject {
             guard self.volume?.id == volume.id, !terminalEjectError else { return }
             phase = .mounted
             if !(error is CancellationError) {
-                showError(publicDiskDetached ? Self.incompleteEjectMessage : "CrabCrypt couldn’t eject this volume.",
+                showError(incompleteEjectMessage ?? "CrabCrypt couldn’t eject this volume.",
                           detail: error.localizedDescription)
             }
             if !preparingRelease { finishQuit(false) }
@@ -678,7 +686,11 @@ final class MountSession: ObservableObject {
         message = summary
     }
 
-    private static let incompleteEjectMessage = "macOS detached the unlocked volume. CrabCrypt couldn’t finish closing the encrypted source."
+    private var incompleteEjectMessage: String? {
+        if sourceDisconnected { return "The drive disconnected. Close any open files so CrabCrypt can finish ejecting the volume." }
+        if publicDiskDetached { return "macOS detached the unlocked volume. CrabCrypt couldn’t finish closing the encrypted source." }
+        return nil
+    }
 
     private func receive(_ event: WorkerEvent, source: String, readWrite: Bool, cachedOuterCredential: Bool = false) {
         switch event {
@@ -692,6 +704,14 @@ final class MountSession: ObservableObject {
             if phase == .unlocking { phase = .attaching }
         case .hiddenProtectionTriggered:
             hiddenProtectionTriggered = true
+        case .sourceDisconnected:
+            sourceDisconnected = true
+            finderRequest = nil
+            showError("The drive disconnected. CrabCrypt is ejecting the volume.")
+            if phase == .mounted {
+                completeMountCommand(.cancelled)
+                phase = .unmounting
+            }
         case .publicDiskDetached:
             publicDiskDetached = true
             finderRequest = nil
@@ -726,9 +746,17 @@ final class MountSession: ObservableObject {
             }
             if kind == .ejectedWithError {
                 let slot = volume?.slot.map { "Slot \($0): " } ?? ""
-                let report = "\(volume?.source ?? source)\n\(slot)\(diagnostic)"
+                let writable = volume.map { !$0.readOnly } ?? readWrite
+                let summary: String
+                if sourceDisconnected {
+                    summary = "The drive disconnected. Reconnect it and unlock the volume again."
+                        + (writable ? " Some recent changes may not have been saved." : "")
+                } else {
+                    summary = kind.message(diagnostic, readWrite: writable)
+                }
+                let report = "\(volume?.source ?? source)\n\(slot)\(sourceDisconnected ? summary : diagnostic)"
                 terminalEjectFailure = (report, dismountReplyDelivered && interactiveEject == nil)
-                showError(kind.message(diagnostic, readWrite: volume.map { !$0.readOnly } ?? readWrite), detail: diagnostic)
+                showError(summary, detail: diagnostic)
             } else if kind == .busy && volume == nil {
                 if phase != .cancelling {
                     showError("Another process is using the encrypted source. Close it or eject its other mount, then try again.", detail: diagnostic)
@@ -741,7 +769,7 @@ final class MountSession: ObservableObject {
                 }
                 if let interactiveEject, interactiveEject == volume?.id { return }
                 phase = .mounted
-                showError(publicDiskDetached ? Self.incompleteEjectMessage : kind.message(diagnostic, readWrite: readWrite),
+                showError(incompleteEjectMessage ?? kind.message(diagnostic, readWrite: readWrite),
                           detail: diagnostic)
                 if !preparingRelease { finishQuit(false) }
             } else if phase != .cancelling {
@@ -850,6 +878,7 @@ final class MountSession: ObservableObject {
         }
         volume = nil
         publicDiskDetached = false
+        sourceDisconnected = false
         interactiveEject = nil
         importReport = nil
         finderRequest = nil

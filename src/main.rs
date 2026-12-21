@@ -749,6 +749,13 @@ fn serve(
         let source_removed = volume.observe_source_removal();
         #[cfg(target_os = "linux")]
         let source_removed = false;
+        let source_just_removed = source_removed && !source_was_removed;
+        source_was_removed = source_removed;
+        #[cfg(target_os = "macos")]
+        if source_just_removed {
+            control.mark_source_disconnected();
+            output.source_disconnected();
+        }
         #[cfg(target_os = "macos")]
         let filesystem = |repair| {
             if source_removed {
@@ -775,8 +782,6 @@ fn serve(
         pending.extend(request);
         let public_gone = !source_removed && !mounted.is_attached()?;
         let requested_by_signal = stop.swap(false, Ordering::Relaxed);
-        let source_just_removed = source_removed && !source_was_removed;
-        source_was_removed = source_removed;
         if requested_by_signal
             || !pending.is_empty()
             || source_just_removed
@@ -821,6 +826,10 @@ fn serve(
                 if protection_triggered && !reported_protection {
                     output.hidden_protection_triggered();
                 }
+                #[cfg(target_os = "macos")]
+                if result.is_err() && !source_removed && volume.observe_source_removal() {
+                    output.source_disconnected();
+                }
                 drop(volume);
                 drop(control);
                 for request in pending {
@@ -847,8 +856,8 @@ fn serve(
                 for request in pending.drain(..) {
                     delivered |= request.reply(&result, false);
                 }
-                // Signal-based eject still needs the busy event when a socket caller gets a reply.
-                if (!busy || requested_by_signal || !delivered)
+                // The app also needs a busy event for a signal or disconnect when a socket caller gets a reply.
+                if (!busy || requested_by_signal || source_just_removed || !delivered)
                     && (!waiting_for_private_client || source_removed)
                     && !(busy && (orphaned || scheduled_source_retry))
                 {

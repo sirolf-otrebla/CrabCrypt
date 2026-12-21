@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 
 struct BackgroundOptions: Codable, Equatable {
@@ -12,6 +13,11 @@ struct BackgroundOptions: Codable, Equatable {
     var ejectWhenSleeping: Bool {
         get { sleepEject == true }
         set { sleepEject = newValue ? true : nil }
+    }
+    private var lockEject: Bool?
+    var ejectWhenLocked: Bool {
+        get { lockEject == true }
+        set { lockEject = newValue ? true : nil }
     }
     var ejectWhenIdle = false
     var idleMinutes = 60
@@ -65,6 +71,7 @@ final class BackgroundPreferences: ObservableObject {
 
 struct BackgroundSettings: View {
     @ObservedObject var preferences: BackgroundPreferences
+    @State private var loginItem = LoginItem()
     @State private var pendingChange: Change?
 
     private enum Change {
@@ -83,6 +90,20 @@ struct BackgroundSettings: View {
 
     var body: some View {
         Form {
+            Section("Login") {
+                Toggle("Launch CrabCrypt at login", isOn: $loginItem.registered)
+                    .onAppear { loginItem.refreshStatus() }
+                    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                        loginItem.refreshStatus()
+                    }
+                if loginItem.status == .requiresApproval {
+                    Text("CrabCrypt won’t launch at login until you allow it in System Settings.")
+                    Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+                }
+                if let error = loginItem.errorMessage {
+                    Text(error).foregroundStyle(.red)
+                }
+            }
             Section("Menu bar") {
                 Toggle("Keep CrabCrypt in the menu bar", isOn: confirmationBinding(.background))
                 Group {
@@ -96,6 +117,7 @@ struct BackgroundSettings: View {
                 Toggle("Eject volumes on quit, logout or shutdown", isOn: $preferences.options.ejectWhenQuitting)
                 Toggle("Eject volumes when this Mac sleeps", isOn: $preferences.options.ejectWhenSleeping)
                     .disabled(!preferences.sleepMonitoringAvailable)
+                Toggle("Eject volumes when the screen locks", isOn: $preferences.options.ejectWhenLocked)
                 Toggle("Eject volumes after inactivity", isOn: $preferences.options.ejectWhenIdle)
                     .disabled(!preferences.options.enabled)
                 if preferences.options.ejectWhenIdle {

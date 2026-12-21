@@ -41,6 +41,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    let shortcuts = GlobalShortcuts(defaults: .standard, registry: SystemShortcutRegistry())
     let sessions = AppSessions<VolumeLaunch>()
     let favorites = FavoritesStore()
     private let favoriteArrivals = FavoriteArrivals()
@@ -52,7 +53,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     let mountTokenSessions = MountTokenSessions()
     let volumeManager = VolumeManager()
     lazy var autoMountDevices = AutoMountDevices(tokenSessions: mountTokenSessions)
-    let startsInBackground = CommandLine.arguments.contains("--background-task")
+    private let backgroundTask = CommandLine.arguments.contains("--background-task")
+    private var launchedAtLogin = false
+    var startsInBackground: Bool {
+        let login = launchedAtLogin || LoginItem.isLoginLaunch(event: NSAppleEventManager.shared().currentAppleEvent)
+        return backgroundTask || (login && BackgroundPreferences.shared.options.enabled)
+    }
     var openWindow: OpenWindowAction?
     private var dismissWindow: DismissWindowAction?
     private var pendingDocuments = [VolumeDocumentRequest]()
@@ -84,18 +90,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     )
 
-    private lazy var sleepMonitor = SystemSleepMonitor { [weak self] in
+    private lazy var sessionMonitor = SystemSessionMonitor(options: { BackgroundPreferences.shared.options }) {
+        [weak self] event, options in
         guard let self else { return }
-        let options = BackgroundPreferences.shared.options
-        guard options.ejectWhenSleeping else { return }
-        MountSession.pausedForSleep = true
+        switch event {
+        case .sleep: MountSession.pausedForSleep = true
+        case .lock: MountSession.pausedForLock = true
+        }
         self.favoriteMountBatch.cancel()
         await self.autoMountDevices.cancelAndWait()
         await self.combinedDeviceStage?.scan.cancelAndWait()
         await self.favoriteMountBatch.cancelAndWait()
         await self.sessions.cancelPendingMounts()
         do {
-            try await self.background.ejectForSleep(options: options) {
+            try await self.background.ejectForSessionEvent(event, options: options) {
                 self.activeTool == nil && self.sessions.writingWorkspaceID == nil && !self.volumeManager.isEjecting()
             }
         } catch {
@@ -105,27 +113,39 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         WindowPrivacy.shared.start()
-        if startsInBackground { backgroundWindows.hideFromMenu() }
+        // An empty login session should stay available until the first window closes.
+        if backgroundTask { backgroundWindows.hideFromMenu() }
+    }
+
+    func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        !startsInBackground
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if CRABCRYPT_LAUNCH_PROBE
         LaunchProbe.start()
         #endif
+        launchedAtLogin = LoginItem.isLoginLaunch(event: NSAppleEventManager.shared().currentAppleEvent)
         sessions.reportEjectWarning = { [weak self] warning in self?.volumeManager.reportProtectionWarning(warning) }
         sessions.reportBackgroundEjectError = { [weak self] error in self?.reportBackgroundEjectError(error) }
         volumeManager.onProtectionWarning = { [weak self] in self?.showProtectionWarnings() }
+        shortcuts.startListening { [weak self] action in self?.performGlobalShortcut(action) }
         observeActiveProtection()
+        if launchedAtLogin { mountLoginFavorites() }
         favoriteArrivals.observeFavorites(in: favorites) { [weak self] entry, attachment in
             self?.favoriteArrivals.queueArrival(entry, attachment: attachment)
             self?.presentFavoriteArrivals()
         }
         let preferences = BackgroundPreferences.shared
-        sleepMonitor.resumeAfterSleep = { [weak self] in
+        sessionMonitor.resumeAfterSleep = { [weak self] in
             MountSession.pausedForSleep = false
             self?.presentFavoriteArrivals()
         }
-        preferences.sleepMonitoringAvailable = sleepMonitor.startMonitoring()
+        sessionMonitor.resumeAfterUnlock = { [weak self] in
+            MountSession.pausedForLock = false
+            self?.presentFavoriteArrivals()
+        }
+        preferences.sleepMonitoringAvailable = sessionMonitor.startMonitoring()
         if !preferences.sleepMonitoringAvailable && preferences.options.ejectWhenSleeping {
             reportBackgroundEjectError("CrabCrypt couldn’t monitor system sleep for automatic eject.")
         }
@@ -387,7 +407,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     func openDocumentWindow(_ request: VolumeDocumentRequest,
                             using openWindow: OpenWindowAction) -> VolumeWorkspace<VolumeLaunch> {
         let existing = sessions.existingWorkspace {
-            guard $0.creation.destinationStep == nil, $0.creation.target == nil else { return false }
+            guard $0.mount.volumeAvailable, $0.creation.destinationStep == nil, $0.creation.target == nil else { return false }
             if request.mountReply != nil && $0.selection.favorite != nil { return false }
             if let disk = request.disk, case .disk(let selected) = $0.selection.source {
                 return selected.id == disk.id
@@ -498,6 +518,30 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         window.canBecomeMain && window.styleMask.contains(.titled)
     }
 
+    private func performGlobalShortcut(_ action: ShortcutAction) {
+        switch action {
+        case .wipePasswords:
+            MountPreferences.shared.wipePasswords()
+        case .mountFavorites, .ejectAll:
+            guard !backgroundBusy, !MountSession.mountsPaused, NSApp.modalWindow == nil,
+                  let openWindow, let dismissWindow else { return }
+            if action == .mountFavorites {
+                mountFavorites(nil, using: openWindow, dismiss: dismissWindow)
+            } else {
+                ejectAllVolumes(using: openWindow)
+            }
+        }
+    }
+
+    func ejectAllVolumes(using openWindow: OpenWindowAction) {
+        Task {
+            let outcome = await volumeManager.eject(nil)
+            if outcome == .noVolumes || (outcome == .finished && volumeManager.error != nil) {
+                openWindow(id: "mounted-volumes")
+            }
+        }
+    }
+
     func observeMenuView(_ view: NSView) {
         backgroundWindows.menuIsVisible = { [weak view] in view?.window?.isVisible == true }
     }
@@ -539,21 +583,29 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private var canPresentFavoriteArrivals: Bool { !quitPending && !MountSession.pausedForSleep }
+    func mountLoginFavorites() {
+        guard !favorites.loginFavorites.isEmpty else { return }
+        favoriteArrivals.queueLogin()
+        presentFavoriteArrivals()
+    }
+
+    private var canPresentFavoriteArrivals: Bool { !quitPending && !MountSession.mountsPaused }
 
     private func presentFavoriteArrivals() {
         guard favoriteArrivals.hasPendingArrivals, canPresentFavoriteArrivals,
               let openWindow, let dismissWindow else { return }
         Task {
-            await favoriteArrivals.presentArrivals(after: favoriteMountBatch, canPresent: { self.canPresentFavoriteArrivals }) {
+            await favoriteArrivals.presentArrivals(after: favoriteMountBatch, canPresent: { self.canPresentFavoriteArrivals }, mountLogin: {
+                self.mountFavorites(nil, atLogin: true, using: openWindow, dismiss: dismissWindow)
+            }) {
                 self.mountFavorites($0, attachment: $1, using: openWindow, dismiss: dismissWindow)
             }
         }
     }
 
-    func mountFavorites(_ selected: FavoriteVolume?, preset: MountPreset = MountPreset(), attachment: UInt64? = nil,
+    func mountFavorites(_ selected: FavoriteVolume?, preset: MountPreset = MountPreset(), attachment: UInt64? = nil, atLogin: Bool = false,
                         using open: OpenWindowAction, dismiss: DismissWindowAction) {
-        guard !quitPending && !MountSession.pausedForSleep && !favoriteMountBatch.running else { return }
+        guard !quitPending && !MountSession.mountsPaused && !favoriteMountBatch.running else { return }
         do {
             let entries: [FavoriteVolume]
             if selected == nil, let profileFile = preset.profileFavoritesFile {
@@ -567,12 +619,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 entries = [entry]
             } else {
                 try favorites.reload()
-                entries = favorites.favorites
+                entries = atLogin ? favorites.loginFavorites : favorites.favorites
             }
-            favoriteMountBatch.start(entries, tokenSessions: mountTokenSessions,
+            favoriteMountBatch.start(entries, loginStore: atLogin ? favorites : nil, tokenSessions: mountTokenSessions,
                                      closeTokenSessions: preset.profileOptions?.closeTokenSessions,
                                      snapshot: { try await self.volumeManager.snapshot(verbose: false) },
-                                     mount: { try await self.mountFavorite($0.applyingMountPreset(preset), preset: preset, attachment: attachment,
+                                     mount: { try await self.mountFavorite($0.applyingMountPreset(preset), preset: preset,
+                                                                          attachment: attachment, atLogin: atLogin,
                                                                           using: open, dismiss: dismiss) },
                                      report: { self.showFavoriteErrors($0, using: open) })
         } catch {
@@ -580,10 +633,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func mountFavorite(_ favorite: FavoriteVolume, preset: MountPreset, attachment: UInt64?,
+    private func mountFavorite(_ favorite: FavoriteVolume, preset: MountPreset, attachment: UInt64?, atLogin: Bool,
                                using open: OpenWindowAction, dismiss: DismissWindowAction) async throws -> Bool {
         if let slot = favorite.mountSlot, !MountPreferences.volumeSlots.contains(slot) { throw FavoritesError.invalidSlot }
         let source = VolumeSource(try favorite.resolve())
+        if atLogin, case .disk(let disk) = source {
+            favoriteArrivals.handleLoginAttachment(disk.id)
+        }
         if let attachment {
             guard case .disk(let disk) = source, disk.id == attachment else { return false }
         }
@@ -703,7 +759,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         let reply: (Bool) -> Void = { allowed in
-            self.sleepMonitor.afterPendingSleep { finishQuit(allowed) }
+            self.sessionMonitor.afterPendingEjects { finishQuit(allowed) }
         }
         quitPending = true
         Task {
@@ -713,7 +769,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 await combinedDeviceStage?.scan.cancelAndWait()
                 combinedDeviceStage?.scan.continueToFavorites()
                 await favoriteMountBatch.cancelAndWait()
-                await sleepMonitor.finishPendingSleep()
+                await sessionMonitor.finishPendingEjects()
                 await background.finishCurrentCheck()
                 if backgroundExit == .emptyRegistry {
                     let volumes = try await volumeManager.snapshot(verbose: false)
@@ -740,8 +796,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        shortcuts.stopListening()
         favoriteArrivals.stopObserving()
-        sleepMonitor.stopMonitoring()
+        sessionMonitor.stopMonitoring()
         volumeManager.cancelInventoryRefresh()
         if let protectionNotificationToken { _ = notify_cancel(protectionNotificationToken) }
         sessions.cancelMountCommands()
@@ -760,7 +817,7 @@ private enum KeyfileTool: String, CaseIterable {
 }
 
 private enum SettingsPane {
-    case mounting, credentials, background, privacy
+    case mounting, credentials, background, privacy, shortcuts
 }
 
 @main
@@ -894,6 +951,9 @@ struct CrabCryptApp: App {
                 WindowPrivacySettings()
                     .tabItem { Label("Privacy", systemImage: "hand.raised") }
                     .tag(SettingsPane.privacy)
+                ShortcutSettings(shortcuts: delegate.shortcuts)
+                    .tabItem { Label("Shortcuts", systemImage: "keyboard") }
+                    .tag(SettingsPane.shortcuts)
             }.fixedSize()
         }
     }
@@ -1029,7 +1089,7 @@ private struct VolumeCommands: Commands {
                 .disabled(volumeMenuActions?.mount == nil)
             Button("Eject Volume") { volumeMenuActions?.eject?() }
                 .disabled(volumeMenuActions?.eject == nil)
-            Button("Eject All", action: ejectAllVolumes)
+            Button("Eject All") { delegate.ejectAllVolumes(using: openWindow) }
                 .disabled(volumeManager.working || volumeManager.refreshing || volumeManager.isEjecting())
             Button("Mounted Volumes…") { openWindow(id: "mounted-volumes") }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
@@ -1093,15 +1153,6 @@ private struct VolumeCommands: Commands {
     private func showSettings(_ pane: SettingsPane) {
         settingsPane = pane
         openSettings()
-    }
-
-    private func ejectAllVolumes() {
-        Task {
-            let outcome = await volumeManager.eject(nil)
-            if outcome == .noVolumes || (outcome == .finished && volumeManager.error != nil) {
-                openWindow(id: "mounted-volumes")
-            }
-        }
     }
 
     private func openHeaderTool(_ action: HeaderAction, changeMode: HeaderChangeMode = .credentials) {
@@ -1533,7 +1584,8 @@ private struct VolumeView: View {
     }
 
     private var favoriteAddAction: FavoriteAddAction? {
-        guard let source, creation.target == nil, session.phase == .idle || session.phase == .mounted else {
+        guard let source, creation.target == nil,
+              session.phase == .idle || (session.phase == .mounted && session.volumeAvailable) else {
             return nil
         }
         return FavoriteAddAction {
@@ -1662,9 +1714,9 @@ private struct VolumeView: View {
 
     @ViewBuilder
     private func mountedContent(_ mounted: MountedVolume) -> some View {
-        let hasFolder = !session.publicDiskDetached && !mounted.mountPoint.isEmpty
+        let hasFolder = session.volumeAvailable && !mounted.mountPoint.isEmpty
         let canAdd = hasFolder && mounted.allowsFilesystemWrites && !session.hiddenProtectionTriggered && mounted.filesystemID != nil
-        if !session.publicDiskDetached {
+        if session.volumeAvailable {
             mountedDetails(mounted, hasFolder: hasFolder, canAdd: canAdd)
         }
         feedback
@@ -1698,7 +1750,7 @@ private struct VolumeView: View {
     }
 
     private var ejectButtonTitle: LocalizedStringKey {
-        if session.publicDiskDetached { return "Retry Eject" }
+        if !session.volumeAvailable { return "Retry Eject" }
         return outerForHidden == nil ? "Eject Volume" : "Eject and Continue…"
     }
 

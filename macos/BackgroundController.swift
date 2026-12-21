@@ -2,6 +2,10 @@ import AppKit
 import IOKit
 import IOKit.pwr_mgt
 
+enum SessionEvent {
+    case sleep, lock
+}
+
 extension BackgroundOptions {
     func allowsForcedEjectOnQuit(automaticExit: Bool, event: NSAppleEventDescriptor?) -> Bool {
         guard forceAutomaticEject else { return false }
@@ -89,11 +93,12 @@ final class BackgroundController {
         while checking { await withCheckedContinuation { checkWaiters.append($0) } }
     }
 
-    func ejectForSleep(options: BackgroundOptions, mayContinue: () -> Bool) async throws {
-        guard options.ejectWhenSleeping else { return }
+    func ejectForSessionEvent(_ event: SessionEvent, options: BackgroundOptions, mayContinue: () -> Bool) async throws {
         guard try await ejectForQuit(force: options.forceAutomaticEject, includeArrivals: true, mayContinue: mayContinue) else {
             throw NSError(domain: "CrabCrypt", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "CrabCrypt was busy and couldn’t finish ejecting volumes before sleep."
+                NSLocalizedDescriptionKey: event == .sleep
+                    ? "CrabCrypt was busy and couldn’t finish ejecting volumes before sleep."
+                    : "CrabCrypt was busy and couldn’t finish ejecting volumes when the screen locked."
             ])
         }
     }
@@ -156,29 +161,41 @@ final class BackgroundController {
     }
 }
 
-// Give the worker time to flush and detach before acknowledging system sleep.
+// Let automatic eject finish before acknowledging system sleep or replying to Quit.
 @MainActor
-final class SystemSleepMonitor {
+final class SystemSessionMonitor {
     // IOKit/IOMessage.h defines these through macros unavailable in Swift.
     static let canSystemSleep: UInt32 = 0xe000_0270
     static let systemWillSleep: UInt32 = 0xe000_0280
     static let systemWillNotSleep: UInt32 = 0xe000_0290
     static let systemHasPoweredOn: UInt32 = 0xe000_0300
+    static let screenLocked = Notification.Name("com.apple.screenIsLocked")
+    static let screenUnlocked = Notification.Name("com.apple.screenIsUnlocked")
+    var resumeAfterUnlock: (@MainActor () -> Void)?
     var resumeAfterSleep: (@MainActor () -> Void)?
 
     private var service: io_connect_t = 0
     private var port: IONotificationPortRef?
     private var notifier: io_object_t = 0
     private var pendingSleep: Task<Void, Never>?
-    private let prepareForSleep: @MainActor () async -> Void
+    private var pendingLock: Task<Void, Never>?
+    private var locked = false
+    private let options: () -> BackgroundOptions
+    private let prepareForEject: @MainActor (SessionEvent, BackgroundOptions) async -> Void
 
-    init(prepareForSleep: @escaping @MainActor () async -> Void) {
-        self.prepareForSleep = prepareForSleep
+    init(options: @escaping () -> BackgroundOptions,
+         prepareForEject: @escaping @MainActor (SessionEvent, BackgroundOptions) async -> Void) {
+        self.options = options
+        self.prepareForEject = prepareForEject
     }
 
     func startMonitoring() -> Bool {
+        for name in [Self.screenLocked, Self.screenUnlocked] {
+            DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenChanged),
+                                                                name: name, object: nil, suspensionBehavior: .deliverImmediately)
+        }
         service = IORegisterForSystemPower(Unmanaged.passUnretained(self).toOpaque(), &port, { ref, _, message, argument in
-            let monitor = Unmanaged<SystemSleepMonitor>.fromOpaque(ref!).takeUnretainedValue()
+            let monitor = Unmanaged<SystemSessionMonitor>.fromOpaque(ref!).takeUnretainedValue()
             let id = Int(bitPattern: argument)
             MainActor.assumeIsolated {
                 monitor.handlePowerMessage(message) { IOAllowPowerChange(monitor.service, id) }
@@ -189,6 +206,32 @@ final class SystemSleepMonitor {
         return true
     }
 
+    @objc private func screenChanged(_ note: Notification) {
+        // Distributed notifications can come from other apps. Confirm the lock
+        // in this login session before allowing an automatic (possibly forced) eject.
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        handleScreenChange(note.name, sessionLocked: session?["CGSSessionScreenIsLocked"] as? Bool == true)
+    }
+
+    func handleScreenChange(_ name: Notification.Name, sessionLocked: Bool) {
+        if name == Self.screenUnlocked && !sessionLocked {
+            guard locked else { return }
+            locked = false
+            if pendingLock == nil { resumeAfterUnlock?() }
+            return
+        }
+        guard name == Self.screenLocked, sessionLocked, !locked else { return }
+        let settings = options()
+        guard settings.ejectWhenLocked else { return }
+        locked = true
+        guard pendingLock == nil else { return }
+        pendingLock = Task {
+            await prepareForEject(.lock, settings)
+            pendingLock = nil
+            if !locked { resumeAfterUnlock?() }
+        }
+    }
+
     func handlePowerMessage(_ message: UInt32, acknowledge: @escaping () -> Void) {
         switch message {
         case Self.systemHasPoweredOn, Self.systemWillNotSleep:
@@ -196,8 +239,10 @@ final class SystemSleepMonitor {
         case Self.canSystemSleep:
             acknowledge()
         case Self.systemWillSleep:
+            let settings = options()
             pendingSleep = Task {
-                await prepareForSleep()
+                if settings.ejectWhenSleeping { await prepareForEject(.sleep, settings) }
+                await pendingLock?.value
                 acknowledge()
                 pendingSleep = nil
             }
@@ -206,19 +251,20 @@ final class SystemSleepMonitor {
         }
     }
 
-    func finishPendingSleep() async {
-        await pendingSleep?.value
+    func finishPendingEjects() async {
+        while let task = pendingSleep ?? pendingLock { await task.value }
     }
 
-    func afterPendingSleep(_ completion: @escaping @MainActor () -> Void) {
-        guard pendingSleep != nil else { completion(); return }
+    func afterPendingEjects(_ completion: @escaping @MainActor () -> Void) {
+        guard pendingSleep != nil || pendingLock != nil else { completion(); return }
         Task {
-            await finishPendingSleep()
+            await finishPendingEjects()
             completion()
         }
     }
 
     func stopMonitoring() {
+        DistributedNotificationCenter.default().removeObserver(self)
         guard service != 0 else { return }
         IODeregisterForSystemPower(&notifier)
         IOServiceClose(service)
